@@ -225,7 +225,8 @@ its own logdir. On RHEL 8 (sysstat 11.7) the first avg-cpu row after a start of 
 
 `sysmon_anomaly.py` reads the logs of one cluster plus `os` (and `_daemon/runs`), and
 writes what was unusual in a window, with what was running at the time. It runs on any
-machine with a copy of the logs; it needs pandas and numpy (`pip install pandas numpy`),
+machine with a copy of the logs; it needs pandas 1.5 or newer and numpy (the distribution's
+`python3-pandas` on Debian 12 / Ubuntu 24.04, or `pip install pandas numpy` in a virtualenv),
 and `sysmon_export.py` and `sysmon_report_html.py` next to it.
 
     ./sysmon_anomaly.py -l /data/system_monitoring_next_logs -c main --from '2026-11-30 00:00' --to '2026-11-30 08:00' --html

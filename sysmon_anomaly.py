@@ -56,7 +56,10 @@ import pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sysmon_export as sx  # noqa: E402
 
-pd.set_option("future.no_silent_downcasting", True)
+try:                                    # pandas 2.2+: no silent downcasting warnings; older ones lack it
+    pd.set_option("future.no_silent_downcasting", True)
+except (KeyError, pd.errors.OptionError):
+    pass
 
 TZ = None   # display time zone: the offset of the first log line read
 
@@ -150,7 +153,7 @@ def keyed(df, check, keys, gauges=(), counters=(), where=None):
     if where is not None:
         df = df[where(df)]
     df = df.assign(_rt=df["_g"].map(by_run_time(df)))
-    groups = df.groupby(list(keys), dropna=False) if keys else [((), df)]
+    groups = df.groupby(keys[0] if len(keys) == 1 else list(keys), dropna=False) if keys else [((), df)]
     for key, sub in groups:
         key = key if isinstance(key, tuple) else (key,)
         prefix = check + ("[" + ",".join(str(k) for k in key) + "]" if keys else "")
@@ -194,7 +197,7 @@ def group_sum(df, check, keys, value, fn="sum"):
     if df.empty:
         return out
     v = num(df[value])
-    for key, sub in df.assign(_v=v).groupby(list(keys), dropna=False):
+    for key, sub in df.assign(_v=v).groupby(keys[0] if len(keys) == 1 else list(keys), dropna=False):
         key = key if isinstance(key, tuple) else (key,)
         out["%s[%s].%s" % (check, ",".join(str(k) for k in key), value)] = sub.groupby("_g")["_v"].agg(fn)
     return out
