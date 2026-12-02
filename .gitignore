@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+
+# copies of real monitoring logs (server data: keep out of the repo)
+cerebro_logs/
+system_monitoring_next_logs/

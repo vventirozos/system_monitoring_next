@@ -7,10 +7,12 @@ library and `psql` 12+; nothing to install. Linux.
 |---|---|
 | `system_monitoring_next.py` | the daemon |
 | `sysmon_export.py` | reads the logs, exports csv / tsv / json / table |
+| `sysmon_anomaly.py` | finds what was unusual overnight and writes a report (markdown, json, csv; `--html`). Needs pandas and numpy |
+| `sysmon_report_html.py` | the self-contained HTML page of `sysmon_anomaly.py --html` |
 | `config.sample` | sample config, copy it to `config.cfg`: complete config: the existing checks, the dba views, and more |
 | `system_monitoring_next.service` | systemd unit with kernel enforced ceilings |
 | `dba_schema.v3.sql` | the dba views some checks use (lock views fixed) |
-| `tests/` | unit tests, and fault injection scripts (throwaway container ONLY) |
+| `tests/` | unit tests, `validate_report.py` (checks an anomaly report against the raw logs), and fault injection scripts (throwaway container ONLY) |
 
 ## Install
 
@@ -217,6 +219,94 @@ Lines cut short by a crash only give a warning. `--pivot` fails when a key appea
 NULL is empty unless `--null TEXT`.
 `list` and `errors` without target cover the global logdir; give the path for a cluster with
 its own logdir. On RHEL 8 (sysstat 11.7) the first avg-cpu row after a start of iostat is all zeros.
+
+## Anomaly report
+
+`sysmon_anomaly.py` reads the logs of one cluster plus `os` (and `_daemon/runs`), and
+writes what was unusual in a window, with what was running at the time. It runs on any
+machine with a copy of the logs; it needs pandas and numpy (`pip install pandas numpy`),
+and `sysmon_export.py` and `sysmon_report_html.py` next to it.
+
+    ./sysmon_anomaly.py -l /data/system_monitoring_next_logs -c main --from '2026-11-30 00:00' --to '2026-11-30 08:00' --html
+    ./sysmon_anomaly.py -l /data/system_monitoring_next_logs -c main --last 8h -o last_night
+    ./sysmon_anomaly.py -l ./copied_logs -c main --step 15s           # a short window: a finer grid
+
+The window: `--from`, `--to`, `--last`. Times without an offset are in the time zone of the
+logs (not of your shell); `YYYY-MM-DD` alone is midnight; an offset (`+08:00`, `-0800`, `Z`) is
+taken as given. `--last` takes `s`, `m`/`min`, `h`, `d`, `w`.
+
+Each line goes after `./sysmon_anomaly.py -l /data/system_monitoring_next_logs`:
+
+    -c main                                                   # the last 12 hours of data
+    -c main --last 8h                                         # the last 8 hours, ending at the newest data
+    -c main --from '2026-11-30 00:00' --to '2026-11-30 08:00' # last night
+    -c main --from 2026-11-30 --to '2026-11-30 08:00'         # the same: a date alone is 00:00
+    -c main --from '2026-11-30 06:00'                         # from 06:00 to the newest data
+    -c main --from '2026-11-30 02:30' --last 45min            # 02:30 to 03:15
+    -c main --to '2026-11-30 04:00' --last 3h                 # 01:00 to 04:00
+    -c main --from '2026-11-30 10:00 +08:00' --last 2h        # in another time zone: 02:00 to 04:00 UTC
+    -c main --from '2026-11-30 02:00Z' --to '2026-11-30 03:00Z'
+    -c main --from '2026-11-30T02:00:30' --last 1h            # seconds and a T are fine
+
+`--to` before `--from` is an error. For a window of an hour or less use `--step 15s`. History
+needs logs for the same hours on earlier days: `--history-days N` (default 7) looks back up to
+N days and uses those that have data; `--history-days 0` compares within the window only.
+
+    -c main --from '2026-11-30 02:00' --to '2026-11-30 04:00' --history-days 0 --step 15s --html
+    -c main --last 8h --history-days 14 -o /tmp/last_night --html report-main.html   # -> /tmp/last_night/report-main.html
+    -c main --last 8h --html /srv/www/reports/main.html                             # a path: written there
+    -c main --last 8h --z 6 --min-areas 4                                           # fewer, bigger incidents
+
+Output in `-o DIR` (default `sysmon_report`):
+
+| file | what |
+|---|---|
+| `report.md` | incidents, standing conditions, drift, data quality ([example](examples/report.md)) |
+| `report.html` | with `--html`: one file, no network; a tab per incident with charts against the usual range, and a guide to reading it ([example](examples/report.html)) |
+| `incidents.json` | everything the report says, as data |
+| `metrics.csv` | one column per metric on the analysis grid; counters as per second rates |
+| `zscores.csv` | the score of every metric at every point |
+
+How it decides:
+
+- **Baseline.** With 2+ earlier days of logs for the same hours, each point is compared with the
+  same time of day (±`--pool`, 15 min) on those days, and with tonight's own surroundings
+  (±1 h): unusual means unusual against both, so a level that held all night is *drift*, not an
+  incident. With 3+ earlier days every metric is calibrated on them (bursty metrics need a bigger
+  jump), and each earlier night is scored the same way, so an incident can be called *not seen
+  on the 4 earlier nights*. Without earlier days (`--history-days 0`, or a fresh install) it
+  compares with tonight's own ±1 h only.
+- **Unusual.** A score of `--z` (5) robust spreads or more, *and* a change big enough to matter
+  (`MIN_CHANGE` in the script: 2 ms disk latency, 1 MB/s, one waiting session, 1M xid age ...).
+- **Incident.** `--min-areas` (3) areas unusual at once (iostat, WAL, checkpointer, ash ...), or
+  fewer with a metric past `--z-strong` (12). Scored by breadth and strength, not duration;
+  below `--min-score` (8) it is a minor blip.
+- **Context.** Statements seen running (`full_activity`; *new* = pg_stat_statements first saw it
+  during the incident), active sessions (`ash`), pg_stat_statements differences, lock waits, open
+  transactions, table counter differences, vacuums, temp files, D state processes, failed
+  monitoring queries.
+- **Standing conditions.** True for the whole window, so no score sees them: transactions open
+  for more than 10 minutes, swap in use, subtransaction overflow, slots holding WAL, dba.state
+  checks failing in most samples, settings waiting for a restart.
+
+Earlier days are cached in `~/.cache/sysmon_anomaly` (`--no-cache` to skip); a night with a
+week of history takes about 30 s.
+
+Limits: pg_stat_statements adds a call's time when it ends, so a long call counts in the
+window it finished in; session samples miss statements shorter than their interval; values are
+per `--step` averages, so a 5 second spike looks lower than its raw sample.
+
+Examples, made from synthetic logs (see [examples/README.md](examples/README.md)):
+[report.md](examples/report.md) and [report.html](examples/report.html) (a night against four
+earlier ones), [report-no-history.md](examples/report-no-history.md) and
+[report-no-history.html](examples/report-no-history.html) (two hours, no history, 15 s grid).
+
+To check a report against the raw logs (independent code, no pandas):
+
+    python3 tests/validate_report.py /data/system_monitoring_next_logs main sysmon_report/incidents.json [--step 15]
+
+It recomputes the metric values and usual levels, table and pg_stat_statements differences,
+running statements and standing conditions of the report, and prints OK / DIFF per figure.
 
 ## License
 
