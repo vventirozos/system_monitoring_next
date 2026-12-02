@@ -291,8 +291,15 @@ How it decides:
   for more than 10 minutes, swap in use, subtransaction overflow, slots holding WAL, dba.state
   checks failing in most samples, settings waiting for a restart.
 
-Earlier days are cached in `~/.cache/sysmon_anomaly` (`--no-cache` to skip); a night with a
-week of history takes about 30 s.
+Earlier days are cached in `~/.cache/sysmon_anomaly` (`--no-cache` to skip).
+
+Cost, measured on a server that logs about 700 MB a day (24 hours, a week of history, no cache):
+about 2 minutes and 730 MB of memory at most; with the earlier days cached, today's logs only.
+It holds one check of one day in memory at a time: the earlier days are read one after another
+(`-j N` reads N in parallel processes, each with a day in memory: faster, N times the memory),
+the context of an incident is read for that incident only, and the standing conditions keep only
+the rows that matter. The disks see a sequential read of the logs of the window (plus the earlier
+days on the first run): the analysis is in memory, and only the report is written.
 
 Limits: pg_stat_statements adds a call's time when it ends, so a long call counts in the
 window it finished in; session samples miss statements shorter than their interval; values are
@@ -307,7 +314,10 @@ earlier ones), [report-no-history.md](examples/report-no-history.md) and
 
 `daily_report.sh` writes a report of the 24 hours that end today at 07:00 (both settable), for each cluster,
 into `/data/sysmon_reports/<cluster>/<date>/` (`report.html`, `report.md`, ... and `run.log`),
-and removes reports older than 30 days. It runs at low priority (`nice`, `ionice`).
+and removes reports older than 30 days. It is meant for the database server itself: it runs at
+low priority (`nice 19`; `ionice` idle class, which only counts with the bfq scheduler: NVMe
+devices usually have none), with one numpy thread, and it offers itself to the OOM killer first
+(`oom_score_adj` 1000), like the daemon. Peak memory is under 1 GB (see above).
 
 Install, next to `sysmon_export.py` (pandas and numpy in a virtualenv, so the system Python
 stays untouched):

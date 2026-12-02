@@ -74,17 +74,28 @@ class Logs:
         self.cluster = cluster
         self.cache = {}
 
-    def read(self, target, check, start, end):
-        """DataFrame of one check, string values, plus _t (epoch) and _g (run)."""
+    def read(self, target, check, start, end, keep=None, cols=None, cache=False):
+        """DataFrame of one check, string values, plus _t (epoch) and _g (run).
+        keep(row) -> bool drops rows while reading; cols keeps only those columns.
+        Nothing is kept in memory after
+        the call unless cache=True (for the small checks read more than once)."""
         global TZ
         key = (target, check, start, end)
         if key in self.cache:
             return self.cache[key]
         files = sx.find_files(self.roots[target], check, start, end)
-        recs = []
+        recs, parts = [], []
         for epoch, ts, row in sx.rows_of(files, start, end, None):
-            row.pop("_sysmon_order", None)
+            if len(recs) >= 20000:      # a dict per row is several times the frame: convert as we go
+                parts.append(pd.DataFrame.from_records(recs))
+                recs = []
+            if keep is not None and not keep(row):
+                continue
             g = row.pop("_sysmon_group", None)
+            if cols is not None:
+                row = {k: row[k] for k in cols if k in row}
+            else:
+                row.pop("_sysmon_order", None)
             row["_t"] = epoch
             row["_g"] = g if isinstance(g, str) else repr(g)
             recs.append(row)
@@ -93,8 +104,13 @@ class Logs:
                 if m:
                     mins = int(m.group(2)) * 60 + int(m.group(3))
                     TZ = datetime.timezone(datetime.timedelta(minutes=-mins if m.group(1) == "-" else mins))
-        df = pd.DataFrame.from_records(recs)
-        self.cache[key] = df
+        if recs or not parts:
+            parts.append(pd.DataFrame.from_records(recs))
+        del recs
+        df = parts[0] if len(parts) == 1 else pd.concat(parts, ignore_index=True, sort=False)
+        del parts
+        if cache:
+            self.cache[key] = df
         return df
 
     def errors(self, target, start, end, checks=None):
@@ -420,7 +436,7 @@ def m_vmstat(df, rt):
 def m_iostat(df, rt):
     if df.empty:
         return {}
-    d = df[df["device"] != "avg-cpu"].copy()
+    d = df[df["device"] != "avg-cpu"][["_g", "_t", "device"] + [c for c in IOSTAT_COLS[1:] if c in df]]
     d = d[~d["device"].str.match(r"^(loop|ram|sr)\d")]
     # members of an array: one series for all of them (nvme0n1 .. nvme17n1 -> nvme*)
     d["device"] = d["device"].str.replace(r"^(nvme)\d+n\d+$", r"\1*", regex=True) \
@@ -430,10 +446,7 @@ def m_iostat(df, rt):
     for c in rates + maxes:
         d[c] = num(d[c])
     agg = d.groupby(["_g", "device"]).agg({**{c: "sum" for c in rates}, **{c: "max" for c in maxes}, "_t": "min"})
-    agg = agg.reset_index()
-    for c in rates + maxes:
-        agg[c] = agg[c].astype(str)
-    return keyed(agg, "iostat", ("device",), gauges=rates + maxes)
+    return keyed(agg.reset_index(), "iostat", ("device",), gauges=rates + maxes)
 
 
 def m_netdev(df, rt):
@@ -514,13 +527,22 @@ def ok_runs(runs, target, check):
     return r.set_index("_g")["_t"]
 
 
+# rows and columns the metrics of a check need (the rest is dropped while reading)
+IOSTAT_COLS = ("device", "r/s", "w/s", "rkB/s", "wkB/s", "r_await", "w_await", "aqu-sz", "%util")
+READ = {
+    "cpu": {"keep": lambda r: r.get("cpu") == "cpu"},                   # the machine total, not every core
+    "iostat": {"keep": lambda r: r.get("device") != "avg-cpu", "cols": IOSTAT_COLS},
+}
+
+
 def load_matrix(logs, start, end, step, pad):
-    """Wide DataFrame on a fixed grid [start, end) with one column per metric."""
+    """Wide DataFrame on a fixed grid [start, end) with one column per metric. One
+    check at a time is in memory: read, turned into series, dropped."""
     runs = logs.read("_daemon", "runs", start - pad, end)
     target_name = {"db": logs.cluster, "os": "os"}
     series, intervals, spans = {}, {}, {}
     for target, check, fn in METRICS:
-        df = logs.read(target, check, start - pad, end)
+        df = logs.read(target, check, start - pad, end, **READ.get(check, {}))
         rt = ok_runs(runs, target_name[target], check)
         exact = rt is not None and len(rt) > 0
         if rt is None:                   # no _daemon/runs: map run ids with the check's own rows
@@ -534,6 +556,8 @@ def load_matrix(logs, start, end, step, pad):
         except Exception as exc:       # one odd check must not lose the report
             sys.stderr.write("sysmon_anomaly: %s: %s: %s\n" % (check, type(exc).__name__, exc))
             continue
+        finally:
+            del df
         for name, s in got.items():
             s = s.dropna()
             s = s[~s.index.duplicated()]
@@ -564,7 +588,7 @@ def load_matrix(logs, start, end, step, pad):
     return m.loc[:, m.notna().any()], intervals
 
 
-CACHE_VERSION = "2"
+CACHE_VERSION = "3"
 
 
 def load_day(logdir, cluster, start, end, step, pad, cache):
@@ -660,11 +684,22 @@ def baseline_self(m, window):
     return med, pd.DataFrame(scale, index=m.index, columns=m.columns), nonzero
 
 
-def baseline_history(m, days, pool):
+def baseline_history(m, days, pool, block=64):
     """Per metric and time of day: median over earlier days (each smoothed over
     +-pool), scale from within-day and between-day spread, and the envelope: the
     median over days of each day's max / min within +-pool. A value inside the
-    envelope is something most earlier nights also reached at this time."""
+    envelope is something most earlier nights also reached at this time.
+    Every step is per metric: done in blocks of metrics, to keep memory low."""
+    if len(m.columns) <= block:
+        return _baseline_history(m, days, pool)
+    parts = [_baseline_history(m[cols], [d[cols] for d in days], pool)
+             for cols in (m.columns[i:i + block] for i in range(0, len(m.columns), block))]
+    cat = lambda xs: pd.concat(xs, axis=1)
+    return (cat([p[0] for p in parts]), cat([p[1] for p in parts]), pd.concat([p[2] for p in parts]),
+            (cat([p[3][0] for p in parts]), cat([p[3][1] for p in parts])))
+
+
+def _baseline_history(m, days, pool):
     meds, mads, nz, his, los = [], [], [], [], []
     for h in days:
         roll = h.rolling(2 * pool + 1, center=True, min_periods=1)
@@ -1154,12 +1189,76 @@ def ctx_rows(df, s, e, cols, dedupe=None, n=10):
     return w[[c for c in cols if c in w]].head(n).fillna("").to_dict("records")
 
 
+def first_seen(logs, s0, e0):
+    """{queryid: oldest stats_since} over the whole window: pg_stat_statements lists a
+    statement when it ends, often after the incident it was part of. One pass, keeping
+    each (queryid, stats_since) pair once."""
+    seen = set()
+
+    def first(r):
+        k = (r.get("queryid"), r.get("stats_since"))
+        if k in seen:
+            return False
+        seen.add(k)
+        return True
+    since = {}
+    for check in ("pgss_all", "pgss_top"):
+        df = logs.read("db", check, s0 - 3600, e0, keep=first, cols=("queryid", "stats_since"))
+        if df.empty or "stats_since" not in df:
+            continue
+        for q, v in zip(df["queryid"], df["stats_since"].map(pg_ts)):
+            if v is not None and (q not in since or v < since[q]):
+                since[q] = v
+    return since
+
+
+def incident_context(logs, ss, ee, chronic, used, since):
+    """What was running in [ss, ee]: each check read for this window only. pg_stat_statements
+    and table_stats get an hour before ss, for a snapshot to take differences from."""
+    rd = lambda check, a=ss, target="db", **kw: logs.read(target, check, a, ee + 1, **kw)   # [a, ee]: ee included
+    fa = rd("full_activity")
+    ash = rd("ash")
+    ash_iv = sample_interval(ash, 5.0)
+    pgss = pd.concat([rd("pgss_all", ss - 3600), rd("pgss_top", ss - 3600)], ignore_index=True)
+    seen_text = {}
+    if not fa.empty and "query_id" in fa:
+        for q, t in zip(fa["query_id"], fa["query"]):
+            if isinstance(q, str) and isinstance(t, str) and t and q not in seen_text:
+                seen_text[q] = re.sub(r"\s+", " ", t).strip()
+    dbst = rd("dbstate", keep=lambda r: (r.get("state") or "OK") != "OK" and r.get("check_id") not in chronic)
+    errs = pd.concat([logs.errors("db", ss, ee + 1, used), logs.errors("os", ss, ee + 1, used)], ignore_index=True)
+    return {
+        "running": ctx_running(fa, ss, ee, since),
+        "ash": ctx_ash(ash, ss, ee, ash_iv), "ash_interval": ash_iv,
+        "pgss": ctx_pgss(pgss, ss, ee, {}), "locks": ctx_lock_tree(rd("lock_tree"), ss, ee),
+        "long": ctx_long(fa, ss, ee), "tables": ctx_tables(rd("table_stats", ss - 3600), ss, ee),
+        "vacuum": ctx_rows(rd("vacuum_progress"), ss, ee, ["pid", "relname", "phase", "wraparound", "wait_event"],
+                           "pid"),
+        "progress": ctx_rows(rd("progress"), ss, ee, ["what", "pid", "relid", "phase"], "pid"),
+        "temp": ctx_rows(rd("temp_files"), ss, ee, ["pid", "usename", "application_name", "files", "bytes"], "pid"),
+        "dstate": ctx_rows(rd("dstate", target="os"), ss, ee, ["STAT", "PID", "USER", "WCHAN", "COMMAND"], "PID"),
+        "dbstate": ctx_rows(dbst, ss, ee, ["check_id", "description", "current_value", "state", "notes"],
+                            ["check_id", "notes"]),
+        "errors": ctx_rows(errs, ss, ee, ["target", "check", "message"], ["check", "message"]),
+        "window": [iso(ss), iso(ee)], "_texts": seen_text}
+
+
 # --------------------------------------------------------------------------
 # Standing conditions: true for the whole window, so no score sees them
 # --------------------------------------------------------------------------
+def secs(v):
+    """seconds of an interval text ('00:10:00.5', '1 day 02:00:00', '12.5'), 0 when empty"""
+    try:
+        return float(sx.numeric(v) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def standing(logs, start, end, runs, cluster):
-    """[{"severity": "warning"|"info", "title": ..., "detail": ...}]"""
+    """([{"severity": "warning"|"info", "title": ..., "detail": ...}], dba.state check ids that
+    are not OK in most samples). Streams: only rows that matter are kept in memory."""
     notes = []
+    recent = max(start, end - 6 * 3600)        # for the checks whose last value is what counts
 
     def add(sev, title, detail):
         notes.append({"severity": sev, "title": title, "detail": detail})
@@ -1173,7 +1272,7 @@ def standing(logs, start, end, runs, cluster):
         r = runs[(runs["target"] == cluster) & (runs["check"] == check) & (runs["status"] == "ok")]
         return int(r["_g"].nunique()) or None
 
-    mem = last(logs.read("os", "mem", start, end))
+    mem = last(logs.read("os", "mem", max(start, end - 3600), end))
     if not mem.empty and "SwapTotal" in mem:
         tot, free = num(mem["SwapTotal"]).iloc[0], num(mem["SwapFree"]).iloc[0]
         if tot and free / tot < 0.1:
@@ -1189,7 +1288,7 @@ def standing(logs, start, end, runs, cluster):
         pend = pend[pend["pending_restart"] == "t"]["name"].unique()
         if len(pend):
             add("info", "Settings waiting for a restart", ", ".join(pend))
-    xid = last(logs.read("db", "xid_age", start, end))
+    xid = last(logs.read("db", "xid_age", recent, end))
     if not xid.empty:
         x = xid.assign(_a=num(xid["xid_age"])).sort_values("_a", ascending=False).iloc[0]
         limit = fmax or 200000000
@@ -1200,7 +1299,11 @@ def standing(logs, start, end, runs, cluster):
         elif x["_a"] > 1e9:
             add("info", "Transaction ID age past 1000M",
                 "Database %s: datfrozenxid age %.0fM (writes stop at about 2000M)." % (x["datname"], x["_a"] / 1e6))
-    fa = logs.read("db", "full_activity", start, end)
+    fa = logs.read("db", "full_activity", start, end,
+                   keep=lambda r: r.get("backend_type") == "client backend" and (
+                       secs(r.get("x_age")) > 600 or ((r.get("state") or "").startswith("idle in transaction")
+                                                      and secs(r.get("s_age")) > 600)),
+                   cols=("pid", "x_age", "s_age", "state", "backend_type", "application_name", "usename"))
     if not fa.empty:
         cl = fa[fa["backend_type"] == "client backend"].assign(_x=num(fa["x_age"]), _s=num(fa["s_age"]))
         app = cl["application_name"].fillna("").replace("", "(no application_name)") + " / " + cl["usename"].fillna("")
@@ -1222,7 +1325,8 @@ def standing(logs, start, end, runs, cluster):
                 "Per application: " + "; ".join("%s: %d session(s), up to %.0f min" % (k, r["count"],
                                                                                        r["max"] / 60)
                                                 for k, r in g.iterrows()) + ".")
-    sub = logs.read("db", "subxact", start, end)
+    sub = logs.read("db", "subxact", start, end, keep=lambda r: r.get("subxact_overflowed") == "t",
+                    cols=("subxact_overflowed", "application_name"))
     if not sub.empty:
         ov = sub[sub["subxact_overflowed"] == "t"]
         if len(ov):
@@ -1233,14 +1337,14 @@ def standing(logs, start, end, runs, cluster):
             add("warning", "Subtransaction overflow" + share,
                 "Sessions with 64+ subtransactions make snapshots slow for everybody. By application: %s."
                 % ", ".join("%s (%d samples)" % kv for kv in apps.items()))
-    slots = last(logs.read("db", "slots", start, end))
+    slots = last(logs.read("db", "slots", recent, end))
     for _, r in slots.iterrows():
         rb = num(pd.Series([r.get("retained_bytes")])).iloc[0]
         if r.get("active") == "f":
             add("warning", "Replication slot %s is inactive" % r["slot_name"], "It retains %.1f GB of WAL." % (rb / 1e9))
         elif rb and rb > 1e9:
             add("info", "Replication slot %s retains %.1f GB of WAL" % (r["slot_name"], rb / 1e9), "")
-    lt = logs.read("db", "lock_totals", start, end)
+    lt = logs.read("db", "lock_totals", start, end, cols=("n", "lock_slots", "fastpath", "locktype"))
     if not lt.empty:
         per = lt.assign(_n=num(lt["n"])).groupby("_g")["_n"].sum()
         slots_ = num(lt["lock_slots"]).max()
@@ -1257,13 +1361,20 @@ def standing(logs, start, end, runs, cluster):
     if not seq.empty:
         for _, r in seq[num(seq["pct_used"]) > 50].iterrows():
             add("warning", "Sequence %s is %s%% used" % (r["sequencename"], r["pct_used"]), "")
-    ds = logs.read("db", "dbstate", start, end)
-    if not ds.empty:
-        runs_ = ds["_g"].nunique()
-        bad = ds[ds["state"].fillna("OK") != "OK"]
+    ds_runs = set()
+
+    def not_ok(r):                              # counts every run, keeps only rows not OK
+        g = r.get("_sysmon_group")
+        ds_runs.add(g if isinstance(g, str) else repr(g))
+        return (r.get("state") or "OK") != "OK"
+    bad = logs.read("db", "dbstate", start, end, keep=not_ok)
+    chronic = set()
+    if not bad.empty:
+        runs_ = len(ds_runs)
         for (cid, desc), g in bad.groupby(["check_id", "description"]):
             share = g["_g"].nunique() / runs_
             if share >= 0.5:
+                chronic.add(cid)
                 note = g["notes"].iloc[-1]
                 add("warning", "dba.state check %s \"%s\" is %s" % (cid, desc, "/".join(g["state"].unique())),
                     "In %d of %d samples (%.0f%%); last value %s%s." % (g["_g"].nunique(), runs_, 100 * share,
@@ -1278,7 +1389,7 @@ def standing(logs, start, end, runs, cluster):
         if f.max() > f.min():
             add("warning", "WAL archiving failed %d times" % (f.max() - f.min()),
                 "Last failure: %s." % arch["last_failed_time"].iloc[-1])
-    return notes
+    return notes, chronic
 
 
 # --------------------------------------------------------------------------
@@ -1390,22 +1501,31 @@ def analyse(args, logs, start, end):
     cache = None if args.no_cache else args.cache
     wanted = [k for k in range(1, args.history_days + 1)
               if sx.find_files(logs.roots["db"], "instance", start - k * 86400, end - k * 86400)]
-    if wanted:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+    loaded = {}
+    if wanted and args.jobs <= 1:
+        # one day at a time, in this process: the least memory. load_day changes the
+        # module's SPARSE and EXACT, as it would in a worker: keep today's.
+        keep = set(SPARSE), set(EXACT)
+        for k in wanted:
+            loaded[k] = load_day(args.logdir, args.cluster, start - k * 86400, end - k * 86400, args.step, pad, cache)
+        SPARSE.clear(); SPARSE.update(keep[0])
+        EXACT.clear(); EXACT.update(keep[1])
+    elif wanted:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
             futs = {k: pool.submit(load_day, args.logdir, args.cluster, start - k * 86400, end - k * 86400,
                                    args.step, pad, cache) for k in wanted}
             loaded = {k: f.result() for k, f in futs.items()}
-        for k in wanted:
-            h, _, sparse = loaded[k]
-            SPARSE.update(sparse)
-            if h.dropna(how="all").shape[0] < 0.5 * len(m):
-                continue
-            h.index = h.index + pd.Timedelta(days=k)
-            # named after the day its window ends (a 07:00 to 07:00 window is that morning's day)
-            last_s = end - k * 86400 - 1
-            day_names.append(pd.Timestamp(last_s, unit="s", tz="UTC").tz_convert(TZ).strftime("%a %b %d")
-                             if TZ else pd.Timestamp(last_s, unit="s").strftime("%a %b %d"))
-            days.append(fill_sparse(h.reindex(index=m.index, columns=m.columns)))
+    for k in wanted:
+        h, _, sparse = loaded[k]
+        SPARSE.update(sparse)
+        if h.dropna(how="all").shape[0] < 0.5 * len(m):
+            continue
+        h.index = h.index + pd.Timedelta(days=k)
+        # named after the day its window ends (a 07:00 to 07:00 window is that morning's day)
+        last_s = end - k * 86400 - 1
+        day_names.append(pd.Timestamp(last_s, unit="s", tz="UTC").tz_convert(TZ).strftime("%a %b %d")
+                         if TZ else pd.Timestamp(last_s, unit="s").strftime("%a %b %d"))
+        days.append(fill_sparse(h.reindex(index=m.index, columns=m.columns)))
     local = max(3, int(pd.Timedelta(args.local) / step) | 1)
     smed, sscale, snz = baseline_self(m, local)
     z_self = score(m, smed, sscale, snz, args.z)
@@ -1462,60 +1582,33 @@ def analyse(args, logs, start, end):
         if gap < args.follow_gap and b["score"] < a["score"]:
             b["follows"] = {"id": a["id"], "gap_min": round(gap)}
 
-    # ---- context, read once for the window
+    # ---- context: read per incident, only its window (a day of full_activity or
+    # pg_stat_statements does not fit comfortably in memory on a busy server)
     s0, e0 = m.index[0].timestamp() - pad, m.index[-1].timestamp() + stepsec
-    ash = logs.read("db", "ash", s0, e0)
-    ash_iv = sample_interval(ash, 5.0)
-    pgss = pd.concat([logs.read("db", "pgss_all", s0 - 3600, e0), logs.read("db", "pgss_top", s0 - 3600, e0)],
-                     ignore_index=True)
-    texts_df = logs.read("db", "pgss_text", s0 - 6 * 3600, e0)
-    texts = dict(zip(texts_df["queryid"], texts_df["query"])) if not texts_df.empty else {}
-    lt = logs.read("db", "lock_tree", s0, e0)
-    fa = logs.read("db", "full_activity", s0, e0)
-    tstats = logs.read("db", "table_stats", s0 - 120, e0)
-    vac = logs.read("db", "vacuum_progress", s0, e0)
-    prog = logs.read("db", "progress", s0, e0)
-    tmp = logs.read("db", "temp_files", s0, e0)
-    dstate = logs.read("os", "dstate", s0, e0)
-    dbst = logs.read("db", "dbstate", s0, e0)
+    runs = logs.read("_daemon", "runs", s0, e0, cache=True)
+    st_notes, chronic = standing(logs, s0, e0, runs, args.cluster)
     used = {c for _, c, _ in METRICS} | {"ash", "pgss_top", "pgss_all", "pgss_text", "lock_tree", "full_activity",
                                          "table_stats", "vacuum_progress", "progress", "temp_files", "dbstate",
                                          "dstate", "int_overflow", "sequence_exhaustion", "settings", "alerts_missing"}
-    errs = pd.concat([logs.errors("db", s0, e0, used), logs.errors("os", s0, e0, used)], ignore_index=True)
-    runs = logs.read("_daemon", "runs", s0, e0)
-    dbst_transient = dbst
-    if not dbst.empty:
-        bad = dbst[dbst["state"].fillna("OK") != "OK"]
-        share = bad.groupby("check_id")["_g"].nunique() / max(dbst["_g"].nunique(), 1)
-        dbst_transient = bad[bad["check_id"].map(share) < 0.5]
-    # first time pg_stat_statements knew each query_id (its oldest stats_since)
-    since = {}
-    if not pgss.empty and "stats_since" in pgss:
-        firsts = pgss.drop_duplicates(["queryid", "stats_since"])
-        for q, v in zip(firsts["queryid"], firsts["stats_since"].map(pg_ts)):
-            if v is not None and (q not in since or v < since[q]):
-                since[q] = v
-    # statement text: pgss_text, else what full_activity saw running with that query_id
-    if not fa.empty and "query_id" in fa:
-        for q, t in zip(fa["query_id"], fa["query"]):
-            if isinstance(q, str) and isinstance(t, str) and t and q not in texts:
-                texts[q] = re.sub(r"\s+", " ", t).strip()
-
+    since = first_seen(logs, s0, e0)
+    wanted_text = set()
     for x in found:
         ss, ee = x["start"].timestamp() - stepsec, x["end"].timestamp() + stepsec
-        x["context"] = {
-            "running": ctx_running(fa, ss, ee, since),
-            "ash": ctx_ash(ash, ss, ee, ash_iv), "ash_interval": ash_iv,
-            "pgss": ctx_pgss(pgss, ss, ee, texts), "locks": ctx_lock_tree(lt, ss, ee),
-            "long": ctx_long(fa, ss, ee), "tables": ctx_tables(tstats, ss, ee),
-            "vacuum": ctx_rows(vac, ss, ee, ["pid", "relname", "phase", "wraparound", "wait_event"], "pid"),
-            "progress": ctx_rows(prog, ss, ee, ["what", "pid", "relid", "phase"], "pid"),
-            "temp": ctx_rows(tmp, ss, ee, ["pid", "usename", "application_name", "files", "bytes"], "pid"),
-            "dstate": ctx_rows(dstate, ss, ee, ["STAT", "PID", "USER", "WCHAN", "COMMAND"], "PID"),
-            "dbstate": ctx_rows(dbst_transient, ss, ee, ["check_id", "description", "current_value", "state",
-                                                         "notes"], ["check_id", "notes"]),
-            "errors": ctx_rows(errs, ss, ee, ["target", "check", "message"], ["check", "message"]),
-            "window": [iso(ss), iso(ee)]}
+        x["context"] = incident_context(logs, ss, ee, chronic, used, since)
+        wanted_text |= {r["queryid"] for r in x["context"]["pgss"]}
+    # statement texts: pgss_text (only the query ids shown), else what full_activity saw running
+    texts = {}
+    if wanted_text:
+        tx = logs.read("db", "pgss_text", s0 - 6 * 3600, e0, keep=lambda r: r.get("queryid") in wanted_text,
+                       cols=("queryid", "query"))
+        if not tx.empty:
+            texts = dict(zip(tx["queryid"], tx["query"]))
+    for x in found:
+        seen_running = x["context"].pop("_texts")
+        for r in x["context"]["pgss"]:
+            r["query"] = texts.get(r["queryid"]) or seen_running.get(r["queryid"], "")
+
+    for x in found:
         # chart data: the strongest metrics, +-max(30 min, duration) around the incident
         span = max(pd.Timedelta(minutes=30), x["end"] - x["start"])
         cs, ce = max(m.index[0], x["start"] - span), min(m.index[-1], x["end"] + span)
@@ -1565,7 +1658,7 @@ def analyse(args, logs, start, end):
         "night_max": night_max,
         "incidents": found, "minor": [{"start": x["start"], "score": x["score"]} for x in minor],
         "timeline": tl, "drift": drifted,
-        "standing": standing(logs, s0, e0, runs, args.cluster),
+        "standing": st_notes,
         "quality": {"failed": failed, "gaps": gaps, "daemon_runs": not runs.empty},
     }
     return clean(report), m, z
@@ -1739,8 +1832,9 @@ def main():
                                                     os.path.expanduser("~/.cache"), "sysmon_anomaly"),
                     help="processed earlier days are kept here (default ~/.cache/sysmon_anomaly)")
     ap.add_argument("--no-cache", action="store_true")
-    ap.add_argument("-j", "--jobs", type=int, default=min(4, os.cpu_count() or 1),
-                    help="days read in parallel (default 4)")
+    ap.add_argument("-j", "--jobs", type=int, default=1,
+                    help="earlier days read in parallel processes (default 1: one at a time, least memory; each "
+                         "process holds one day)")
     args = ap.parse_args()
 
     logs = Logs(args.logdir, args.cluster)

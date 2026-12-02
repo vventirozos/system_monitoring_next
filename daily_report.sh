@@ -23,6 +23,7 @@
 #   SYSMON_REPORT_DATE the day the window ends            today; set it to redo a past day
 #
 # Exit status 1 if the report of any cluster failed (cron mails the output).
+# Memory: under 1 GB for 24 hours with a week of history (earlier days one at a time).
 set -u
 
 LOGDIR=${SYSMON_LOGDIR:-/data/system_monitoring_next_logs}
@@ -54,9 +55,13 @@ case $HOURS in
                    exit 2 ;;
 esac
 
-# low priority: the database comes first
+# low priority: the database comes first. If memory runs out, the OOM killer takes
+# this report, not PostgreSQL (raising one's own oom_score_adj needs no privilege).
 LOW="nice -n 19"
 command -v ionice >/dev/null 2>&1 && LOW="$LOW ionice -c3"
+[ -w /proc/$$/oom_score_adj ] && echo 1000 >/proc/$$/oom_score_adj 2>/dev/null
+# one thread for numpy's math libraries (they start one per core by default)
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 status=0
 for cluster in $CLUSTERS; do
@@ -65,7 +70,7 @@ for cluster in $CLUSTERS; do
     # shellcheck disable=SC2086
     if ! $LOW "$PYTHON" "$HERE/sysmon_anomaly.py" -l "$LOGDIR" -c "$cluster" \
             --to "$DAY $AT" --last "${HOURS}h" -o "$dir" --html \
-            --cache "$OUT/.cache" -j 2 $OPTIONS >"$dir/run.log" 2>&1; then
+            --cache "$OUT/.cache" $OPTIONS >"$dir/run.log" 2>&1; then
         echo "daily_report: $cluster: failed, see $dir/run.log:" >&2
         tail -5 "$dir/run.log" >&2
         status=1
