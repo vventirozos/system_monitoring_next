@@ -328,13 +328,14 @@ Settings are environment variables, set in the cron file:
 
 | variable | default | |
 |---|---|---|
+| `SYSMON_HOME` | the script's folder | folder of `sysmon_anomaly.py`, `sysmon_report_html.py` and `sysmon_export.py` |
 | `SYSMON_LOGDIR` | `/data/system_monitoring_next_logs` | the daemon's log directory |
 | `SYSMON_CLUSTERS` | `main` | clusters, separated by spaces |
 | `SYSMON_REPORTS` | `/data/sysmon_reports` | where reports go |
 | `SYSMON_REPORT_AT` | `07:00` | end of the window, `HH:MM` in the logs' time zone |
 | `SYSMON_REPORT_HOURS` | `24` | length of the window, whole hours |
 | `SYSMON_KEEP_DAYS` | `30` | days of reports to keep |
-| `SYSMON_PYTHON` | `python3` | a python with pandas and numpy |
+| `SYSMON_PYTHON` | `python3` | a python with pandas and numpy (an absolute path: cron's `PATH` is short) |
 | `SYSMON_OPTIONS` | | more options, e.g. `--min-score 12 --max-incidents 20` |
 | `SYSMON_REPORT_DATE` | today | the day the window ends: to make a past day's report again |
 
@@ -348,6 +349,12 @@ Windows, as `SYSMON_REPORT_AT` / `SYSMON_REPORT_HOURS` (the cron time goes a few
 | business hours, 08:00 to 18:00 | `18:00` | `10` | `10 18 * * 1-5` |
 
     SYSMON_REPORT_DATE=2026-11-30 /opt/system_monitoring_next/daily_report.sh    # redo the report of Nov 30
+
+Use absolute paths: cron starts in the user's home directory. Without `SYSMON_HOME` the script
+must sit next to `sysmon_anomaly.py` (a symlink to it elsewhere does not count); with it, it
+can be anywhere:
+
+    10 7 * * * postgres SYSMON_HOME=/opt/system_monitoring_next /usr/local/bin/daily_report.sh
 
 Every run of a cron file shares its settings: for two windows (a night and a business-day
 report) use two cron lines that set the variables on the command line, and different

@@ -11,6 +11,7 @@
 # lets each run reuse the earlier days that the previous runs cached.
 #
 # Settings, from the environment (or change the defaults here):
+#   SYSMON_HOME        folder of sysmon_anomaly.py        the folder of this script
 #   SYSMON_LOGDIR      log directory of the daemon        /data/system_monitoring_next_logs
 #   SYSMON_CLUSTERS    clusters, separated by spaces      main
 #   SYSMON_REPORTS     where reports go                   /data/sysmon_reports
@@ -33,7 +34,12 @@ KEEP_DAYS=${SYSMON_KEEP_DAYS:-30}
 PYTHON=${SYSMON_PYTHON:-python3}
 OPTIONS=${SYSMON_OPTIONS:-}
 DAY=${SYSMON_REPORT_DATE:-$(date +%F)}
-HERE=$(cd "$(dirname "$0")" && pwd)
+HERE=${SYSMON_HOME:-$(cd "$(dirname "$0")" && pwd)}
+
+if [ ! -f "$HERE/sysmon_anomaly.py" ]; then
+    echo "daily_report: no sysmon_anomaly.py in $HERE (set SYSMON_HOME to the folder of the tools)" >&2
+    exit 2
+fi
 
 case $DAY in
     [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;;
