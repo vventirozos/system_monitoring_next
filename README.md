@@ -10,6 +10,7 @@ library and `psql` 12+; nothing to install. Linux.
 | `sysmon_anomaly.py` | finds what was unusual overnight and writes a report (markdown, json, csv; `--html`). Needs pandas and numpy |
 | `sysmon_report_html.py` | the self-contained HTML page of `sysmon_anomaly.py --html` |
 | `daily_report.sh` | runs `sysmon_anomaly.py` from cron: a report of the last 24 hours every day |
+| `mail_report.sh` | mails that day's `report.html` as an attachment (swaks) |
 | `config.sample` | sample config, copy it to `config.cfg`: complete config: the existing checks, the dba views, and more |
 | `system_monitoring_next.service` | systemd unit with kernel enforced ceilings |
 | `dba_schema.v3.sql` | the dba views some checks use (lock views fixed) |
@@ -324,8 +325,8 @@ stays untouched):
 
     python3 -m venv /opt/sysmon-venv
     /opt/sysmon-venv/bin/pip install pandas numpy
-    cp sysmon_anomaly.py sysmon_report_html.py daily_report.sh /opt/system_monitoring_next/
-    chmod 755 /opt/system_monitoring_next/daily_report.sh
+    cp sysmon_anomaly.py sysmon_report_html.py daily_report.sh mail_report.sh /opt/system_monitoring_next/
+    chmod 755 /opt/system_monitoring_next/daily_report.sh /opt/system_monitoring_next/mail_report.sh
     mkdir -p /data/sysmon_reports
     chown postgres:postgres /data/sysmon_reports
 
@@ -379,6 +380,28 @@ runs processed (cached in `/data/sysmon_reports/.cache`). If a cluster's report 
 prints the end of its `run.log` and exits 1, so cron mails it; the other clusters still run.
 Comparisons with earlier days start once there are logs for the same hours on 2 of them; the
 first days of a fresh install are compared with the day itself.
+
+To mail each report, `report.html` attached: `mail_report.sh`, with `swaks` installed. It
+reads the same settings, so it finds the report of the same day, plus:
+
+| variable | default | what |
+|---|---|---|
+| `SYSMON_MAIL_TO` | (must be set) | recipients, separated by commas: `first.person@example.com,second.person@example.com` |
+| `SYSMON_MAIL_FROM` | `sysmon@<host>` | sender |
+| `SYSMON_MAIL_SERVER` | | SMTP server[:port]; without it swaks delivers to the recipients' MX |
+
+Run it after the report, only when that succeeded; settings at the top of the cron file apply
+to both:
+
+    SYSMON_REPORTS=/data/sysmon_reports
+    SYSMON_CLUSTERS=main
+    SYSMON_MAIL_TO=first.person@example.com,second.person@example.com
+    10 7 * * * postgres /opt/system_monitoring_next/daily_report.sh && /opt/system_monitoring_next/mail_report.sh
+
+One mail per cluster, subject `<cluster> anomaly report <date>`. A missing report or a failed
+send exits 1 (cron mails the message), no recipient set exits 2. The report draws its charts
+with JavaScript: open the attachment in a browser, not in the mail client's preview. To resend
+a day: `SYSMON_REPORT_DATE=2026-11-30 mail_report.sh`.
 
 To check a report against the raw logs (independent code, no pandas):
 
