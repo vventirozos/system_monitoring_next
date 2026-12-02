@@ -9,6 +9,7 @@ library and `psql` 12+; nothing to install. Linux.
 | `sysmon_export.py` | reads the logs, exports csv / tsv / json / table |
 | `sysmon_anomaly.py` | finds what was unusual overnight and writes a report (markdown, json, csv; `--html`). Needs pandas and numpy |
 | `sysmon_report_html.py` | the self-contained HTML page of `sysmon_anomaly.py --html` |
+| `daily_report.sh` | runs `sysmon_anomaly.py` from cron: a report of the last 24 hours every day |
 | `config.sample` | sample config, copy it to `config.cfg`: complete config: the existing checks, the dba views, and more |
 | `system_monitoring_next.service` | systemd unit with kernel enforced ceilings |
 | `dba_schema.v3.sql` | the dba views some checks use (lock views fixed) |
@@ -300,6 +301,49 @@ Examples, made from synthetic logs (see [examples/README.md](examples/README.md)
 [report.md](examples/report.md) and [report.html](examples/report.html) (a night against four
 earlier ones), [report-no-history.md](examples/report-no-history.md) and
 [report-no-history.html](examples/report-no-history.html) (two hours, no history, 15 s grid).
+
+### Daily report
+
+`daily_report.sh` writes a report of the 24 hours that end today at 07:00, for each cluster,
+into `/data/sysmon_reports/<cluster>/<date>/` (`report.html`, `report.md`, ... and `run.log`),
+and removes reports older than 30 days. It runs at low priority (`nice`, `ionice`).
+
+Install, next to `sysmon_export.py` (pandas and numpy in a virtualenv, so the system Python
+stays untouched):
+
+    python3 -m venv /opt/sysmon-venv
+    /opt/sysmon-venv/bin/pip install pandas numpy
+    cp sysmon_anomaly.py sysmon_report_html.py daily_report.sh /opt/system_monitoring_next/
+    chmod 755 /opt/system_monitoring_next/daily_report.sh
+    mkdir -p /data/sysmon_reports
+    chown postgres:postgres /data/sysmon_reports
+
+`/etc/cron.d/sysmon-report` (run a few minutes after the end time, so its data is written):
+
+    SYSMON_PYTHON=/opt/sysmon-venv/bin/python
+    SYSMON_CLUSTERS="main"
+    10 7 * * * postgres /opt/system_monitoring_next/daily_report.sh
+
+Settings are environment variables, set in the cron file:
+
+| variable | default | |
+|---|---|---|
+| `SYSMON_LOGDIR` | `/data/system_monitoring_next_logs` | the daemon's log directory |
+| `SYSMON_CLUSTERS` | `main` | clusters, separated by spaces |
+| `SYSMON_REPORTS` | `/data/sysmon_reports` | where reports go |
+| `SYSMON_REPORT_AT` | `07:00` | end of the 24 hours, in the logs' time zone |
+| `SYSMON_KEEP_DAYS` | `30` | days of reports to keep |
+| `SYSMON_PYTHON` | `python3` | a python with pandas and numpy |
+| `SYSMON_OPTIONS` | | more options, e.g. `--min-score 12 --max-incidents 20` |
+| `SYSMON_REPORT_DATE` | today | the day the 24 hours end: to make a past day's report again |
+
+    SYSMON_REPORT_DATE=2026-11-30 /opt/system_monitoring_next/daily_report.sh    # redo the report of Nov 30
+
+The end time is fixed (not `--last 24h`) so that each run reuses the earlier days the previous
+runs processed (cached in `/data/sysmon_reports/.cache`). If a cluster's report fails the script
+prints the end of its `run.log` and exits 1, so cron mails it; the other clusters still run.
+Comparisons with earlier days start once there are logs for the same hours on 2 of them; the
+first days of a fresh install are compared with the day itself.
 
 To check a report against the raw logs (independent code, no pandas):
 

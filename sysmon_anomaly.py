@@ -1398,8 +1398,10 @@ def analyse(args, logs, start, end):
             if h.dropna(how="all").shape[0] < 0.5 * len(m):
                 continue
             h.index = h.index + pd.Timedelta(days=k)
-            day_names.append(pd.Timestamp(start - k * 86400, unit="s", tz="UTC").tz_convert(TZ).strftime("%a %b %d")
-                             if TZ else pd.Timestamp(start - k * 86400, unit="s").strftime("%a %b %d"))
+            # named after the day its window ends (a 07:00 to 07:00 window is that morning's day)
+            last_s = end - k * 86400 - 1
+            day_names.append(pd.Timestamp(last_s, unit="s", tz="UTC").tz_convert(TZ).strftime("%a %b %d")
+                             if TZ else pd.Timestamp(last_s, unit="s").strftime("%a %b %d"))
             days.append(fill_sparse(h.reindex(index=m.index, columns=m.columns)))
     local = max(3, int(pd.Timedelta(args.local) / step) | 1)
     smed, sscale, snz = baseline_self(m, local)
