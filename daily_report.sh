@@ -1,8 +1,8 @@
 #!/bin/sh
-# daily_report.sh - anomaly report of the last 24 hours, one folder per cluster and day.
+# daily_report.sh - daily anomaly report, one folder per cluster and day.
 #
-# The 24 hours end today at SYSMON_REPORT_AT (07:00): run it from cron a few minutes
-# later, for example
+# The window ends today at SYSMON_REPORT_AT (07:00) and is SYSMON_REPORT_HOURS long
+# (24): run it from cron a few minutes after the end, for example
 #
 #   10 7 * * * postgres /opt/system_monitoring_next/daily_report.sh
 #
@@ -14,11 +14,12 @@
 #   SYSMON_LOGDIR      log directory of the daemon        /data/system_monitoring_next_logs
 #   SYSMON_CLUSTERS    clusters, separated by spaces      main
 #   SYSMON_REPORTS     where reports go                   /data/sysmon_reports
-#   SYSMON_REPORT_AT   end of the 24 hours, logs' time    07:00
+#   SYSMON_REPORT_AT   end of the window, logs' time      07:00
+#   SYSMON_REPORT_HOURS length of the window, hours       24 (22:00 to 08:00: AT=08:00, HOURS=10)
 #   SYSMON_KEEP_DAYS   days of reports to keep            30
 #   SYSMON_PYTHON      python with pandas and numpy       python3
 #   SYSMON_OPTIONS     more sysmon_anomaly.py options     (none), e.g. "--min-score 12 --max-incidents 20"
-#   SYSMON_REPORT_DATE the day the 24 hours end           today; set it to redo a past day
+#   SYSMON_REPORT_DATE the day the window ends            today; set it to redo a past day
 #
 # Exit status 1 if the report of any cluster failed (cron mails the output).
 set -u
@@ -27,18 +28,25 @@ LOGDIR=${SYSMON_LOGDIR:-/data/system_monitoring_next_logs}
 CLUSTERS=${SYSMON_CLUSTERS:-main}
 OUT=${SYSMON_REPORTS:-/data/sysmon_reports}
 AT=${SYSMON_REPORT_AT:-07:00}
+HOURS=${SYSMON_REPORT_HOURS:-24}
 KEEP_DAYS=${SYSMON_KEEP_DAYS:-30}
 PYTHON=${SYSMON_PYTHON:-python3}
 OPTIONS=${SYSMON_OPTIONS:-}
 DAY=${SYSMON_REPORT_DATE:-$(date +%F)}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-# the day before DAY: GNU date, else BSD date
-PREV=$(date -d "$DAY - 1 day" +%F 2>/dev/null || date -j -v-1d -f %F "$DAY" +%F 2>/dev/null)
-if [ -z "$PREV" ]; then
-    echo "daily_report: bad SYSMON_REPORT_DATE '$DAY' (use YYYY-MM-DD)" >&2
-    exit 2
-fi
+case $DAY in
+    [0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;;
+    *) echo "daily_report: bad SYSMON_REPORT_DATE '$DAY' (use YYYY-MM-DD)" >&2; exit 2 ;;
+esac
+case $AT in
+    [0-2][0-9]:[0-5][0-9]) ;;
+    *) echo "daily_report: bad SYSMON_REPORT_AT '$AT' (use HH:MM)" >&2; exit 2 ;;
+esac
+case $HOURS in
+    ''|*[!0-9]*|0) echo "daily_report: bad SYSMON_REPORT_HOURS '$HOURS' (a whole number of hours, 1 or more)" >&2
+                   exit 2 ;;
+esac
 
 # low priority: the database comes first
 LOW="nice -n 19"
@@ -50,7 +58,7 @@ for cluster in $CLUSTERS; do
     mkdir -p "$dir" || { status=1; continue; }
     # shellcheck disable=SC2086
     if ! $LOW "$PYTHON" "$HERE/sysmon_anomaly.py" -l "$LOGDIR" -c "$cluster" \
-            --from "$PREV $AT" --to "$DAY $AT" -o "$dir" --html \
+            --to "$DAY $AT" --last "${HOURS}h" -o "$dir" --html \
             --cache "$OUT/.cache" -j 2 $OPTIONS >"$dir/run.log" 2>&1; then
         echo "daily_report: $cluster: failed, see $dir/run.log:" >&2
         tail -5 "$dir/run.log" >&2

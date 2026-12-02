@@ -304,7 +304,7 @@ earlier ones), [report-no-history.md](examples/report-no-history.md) and
 
 ### Daily report
 
-`daily_report.sh` writes a report of the 24 hours that end today at 07:00, for each cluster,
+`daily_report.sh` writes a report of the 24 hours that end today at 07:00 (both settable), for each cluster,
 into `/data/sysmon_reports/<cluster>/<date>/` (`report.html`, `report.md`, ... and `run.log`),
 and removes reports older than 30 days. It runs at low priority (`nice`, `ionice`).
 
@@ -331,13 +331,30 @@ Settings are environment variables, set in the cron file:
 | `SYSMON_LOGDIR` | `/data/system_monitoring_next_logs` | the daemon's log directory |
 | `SYSMON_CLUSTERS` | `main` | clusters, separated by spaces |
 | `SYSMON_REPORTS` | `/data/sysmon_reports` | where reports go |
-| `SYSMON_REPORT_AT` | `07:00` | end of the 24 hours, in the logs' time zone |
+| `SYSMON_REPORT_AT` | `07:00` | end of the window, `HH:MM` in the logs' time zone |
+| `SYSMON_REPORT_HOURS` | `24` | length of the window, whole hours |
 | `SYSMON_KEEP_DAYS` | `30` | days of reports to keep |
 | `SYSMON_PYTHON` | `python3` | a python with pandas and numpy |
 | `SYSMON_OPTIONS` | | more options, e.g. `--min-score 12 --max-incidents 20` |
-| `SYSMON_REPORT_DATE` | today | the day the 24 hours end: to make a past day's report again |
+| `SYSMON_REPORT_DATE` | today | the day the window ends: to make a past day's report again |
+
+Windows, as `SYSMON_REPORT_AT` / `SYSMON_REPORT_HOURS` (the cron time goes a few minutes after the end):
+
+| window | AT | HOURS | cron |
+|---|---|---|---|
+| 07:00 to 07:00 (the default) | `07:00` | `24` | `10 7 * * *` |
+| midnight to midnight | `00:00` | `24` | `10 0 * * *` |
+| the night, 22:00 to 08:00 | `08:00` | `10` | `10 8 * * *` |
+| business hours, 08:00 to 18:00 | `18:00` | `10` | `10 18 * * 1-5` |
 
     SYSMON_REPORT_DATE=2026-11-30 /opt/system_monitoring_next/daily_report.sh    # redo the report of Nov 30
+
+Every run of a cron file shares its settings: for two windows (a night and a business-day
+report) use two cron lines that set the variables on the command line, and different
+`SYSMON_REPORTS` folders:
+
+    10 8 * * *    postgres SYSMON_REPORT_AT=08:00 SYSMON_REPORT_HOURS=10 SYSMON_REPORTS=/data/sysmon_reports/night /opt/system_monitoring_next/daily_report.sh
+    10 18 * * 1-5 postgres SYSMON_REPORT_AT=18:00 SYSMON_REPORT_HOURS=10 SYSMON_REPORTS=/data/sysmon_reports/day /opt/system_monitoring_next/daily_report.sh
 
 The end time is fixed (not `--last 24h`) so that each run reuses the earlier days the previous
 runs processed (cached in `/data/sysmon_reports/.cache`). If a cluster's report fails the script
