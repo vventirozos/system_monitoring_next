@@ -276,14 +276,19 @@ How it decides:
   same time of day (±`--pool`, 15 min) on those days, and with tonight's own surroundings
   (±1 h): unusual means unusual against both, so a level that held all night is *drift*, not an
   incident. With 3+ earlier days every metric is calibrated on them (bursty metrics need a bigger
-  jump), and each earlier night is scored the same way, so an incident can be called *not seen
-  on the 4 earlier nights*. Without earlier days (`--history-days 0`, or a fresh install) it
+  jump), and each earlier day is scored the same way and its incidents compared with this
+  window's: the same kind (at least half of the areas shared) about as big, or at the same time
+  of day, means routine; none means *not seen on the 4 earlier days*. Without earlier days (`--history-days 0`, or a fresh install) it
   compares with tonight's own ±1 h only.
 - **Unusual.** A score of `--z` (5) robust spreads or more, *and* a change big enough to matter
   (`MIN_CHANGE` in the script: 2 ms disk latency, 1 MB/s, one waiting session, 1M xid age ...).
-- **Incident.** `--min-areas` (3) areas unusual at once (iostat, WAL, checkpointer, ash ...), or
-  fewer with a metric past `--z-strong` (12). Scored by breadth and strength, not duration;
-  below `--min-score` (8) it is a minor blip.
+- **Incident.** `--min-areas` (3) areas unusual at once (disk, cpu, memory, network, sessions,
+  locks, WAL, checkpointer ...), or fewer with a metric past `--z-strong` (12). Checks that see
+  one event from different sides are one area (`AREAS` in the script: a burst of writes shows in
+  iostat, vmstat and the kernel counters, and counts once). Scored by breadth and strength, not
+  duration; below `--min-score` (8) it is a minor blip.
+- **Recurring.** Incidents and blips at the same minute of the hour, in at least 40% of the
+  hours of the window, are listed once as *every hour at :31*: something scheduled.
 - **Context.** Statements seen running (`full_activity`; *new* = pg_stat_statements first saw it
   during the incident), active sessions (`ash`), pg_stat_statements differences, lock waits, open
   transactions, table counter differences, vacuums, temp files, D state processes, failed

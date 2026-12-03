@@ -58,7 +58,7 @@ a { color: var(--series); }
 .wrap { max-width: 1240px; margin: 0 auto; padding: 0 28px; }
 
 /* header */
-header.top { padding: 30px 0 8px; }
+header.top { padding-top: 30px; padding-bottom: 8px; }
 .toprow { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; flex-wrap: wrap; }
 .cluster { font-size: 15px; color: var(--ink-2); margin: 0; font-weight: 500; }
 .cluster b { color: var(--ink); font-weight: 650; }
@@ -108,6 +108,9 @@ h3 { font-size: 16px; margin: 0 0 8px; font-weight: 650; }
 .status svg { flex: none; }
 .status.critical { color: var(--critical-ink); }
 .status.seen { color: var(--ink-2); font-weight: 500; }
+.statusbox { display: inline-flex; flex-direction: column; gap: 1px; }
+.status.sub { font-size: 12.5px; font-weight: 400; padding-left: 18px; }
+.also { font-size: 12px; color: var(--ink-3); margin: -4px 0 6px; word-break: break-all; }
 
 /* tables */
 .tablewrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; background: var(--panel); }
@@ -229,7 +232,7 @@ footer { color: var(--ink-3); font-size: 12.5px; padding: 0 0 40px; }
   </div>
   <h1 id="headline"></h1>
   <p class="sub" id="subline"></p>
-  <div class="strip" id="strip" aria-label="Unusual areas through the night"></div>
+  <div class="strip" id="strip" aria-label="Unusual areas through the window"></div>
 </header>
 <nav class="tabs" aria-label="Report sections"><div class="wrap"><div class="tablist" role="tablist" id="tablist"></div></div></nav>
 <main class="wrap" id="panels"></main>
@@ -262,8 +265,15 @@ function sv(tag, attrs) {
 function hm(iso) { return iso ? iso.slice(11, 16) : "-"; }
 function hms(iso) { return iso ? iso.slice(11, 19) : "-"; }
 function ms(iso) { return Date.parse(iso); }
+function pad2(n) { return String(n).padStart(2, "0"); }
 function plural(n, w) { return n + " " + w + (n === 1 ? "" : "s"); }
-function offsetLabel(iso) { var o = iso.slice(19); return o === "Z" ? "UTC" : "UTC" + o.replace("-", "−"); }
+function offsetOf(iso) { var m = /(Z|[+-]\d\d:?\d\d)$/.exec(iso); return m ? m[1] : "Z"; }
+function offsetMin(iso) { var o = offsetOf(iso); return o === "Z" ? 0 : (o[0] === "-" ? -1 : 1) * (+o.slice(1, 3) * 60 + +o.slice(-2)); }
+function offsetLabel(iso) { var o = offsetOf(iso); return o === "Z" || /^[+-]00:?00$/.test(o) ? "UTC" : "UTC" + o.replace("-", "−"); }
+function dayShort(iso) {
+  var d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)));
+  return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" });
+}
 function dateLabel(iso) {
   var d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)));
   return d.toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
@@ -296,12 +306,13 @@ function fmt(v, u) {
 }
 function ms2(v) { return v == null ? "-" : (v >= 60000 ? (v / 60000).toFixed(1) + " min" : v >= 1000 ? (v / 1000).toFixed(1) + " s" : Math.round(v) + " ms"); }
 var NICE = {
-  instance: "Sessions (instance)", database_stats: "Database counters", wal: "WAL", checkpointer: "Checkpointer",
+  disk: "Disk I/O", memory: "Memory", network: "Network", sessions: "Sessions", locks: "Locks",
+  maintenance: "Vacuum and maintenance", instance: "Sessions (instance)", wal: "WAL", checkpointer: "Checkpointer and background writer",
   io: "pg_stat_io", archiver: "Archiver", pgss_info: "pg_stat_statements info", slru: "SLRU caches", slots: "Replication slots",
   slot_stats: "Slot stats", replication: "Replication", wal_files: "WAL files", dbstate: "dba.state checks",
-  ash: "Active sessions (ash)", lock_totals: "Locks held", lock_tree: "Lock waits", temp_files: "Temp files",
+  ash: "Active sessions (ash)", lock_totals: "Locks held", lock_tree: "Lock waits", database_stats: "Database counters", temp_files: "Temp files",
   subxact: "Subtransactions", xmin_holders: "xmin holders", conn_count: "Connections", vacuum_progress: "Vacuum",
-  progress: "Maintenance", xid_age: "Transaction ID age", loadavg: "Load average", cpu: "CPU", mem: "Memory",
+  progress: "Maintenance", xid_age: "Transaction ID age", loadavg: "Load average", cpu: "CPU and run queue", mem: "Memory",
   psi: "Pressure (PSI)", vmstat_counters: "Kernel VM counters", vmstat: "vmstat", iostat: "Disks (iostat)",
   netdev: "Network", tcp: "TCP", sockets: "Sockets", pg_processes: "Postgres processes", dstate: "D-state processes",
   df: "Disk space", numa: "NUMA", mem_private: "Process memory"
@@ -325,10 +336,15 @@ function triangle(color) {
   return s;
 }
 function incidentStatus(x) {
-  var n = R.night_max.length;
-  if (x.nights === 0) return el("span", { cls: "status critical" }, [diamond("var(--critical)"), "Not seen on the " + n + " earlier nights"]);
-  if (x.nights != null) return el("span", { cls: "status seen" }, [ring("var(--ink-3)"), "As big on " + x.nights + " of " + n + " earlier nights"]);
-  return el("span", { cls: "status seen" }, [ring("var(--ink-3)"), "No earlier nights to compare"]);
+  var n = R.night_max.length, box = el("span", { cls: "statusbox" }), line;
+  if (x.nights === 0) line = el("span", { cls: "status critical" }, [diamond("var(--critical)"), "Not seen on the " + n + " earlier days"]);
+  else if (x.same_time) line = el("span", { cls: "status seen" }, [ring("var(--ink-3)"), "At this time on " + x.same_time + " of " + n + " earlier days"]);
+  else if (x.nights != null) line = el("span", { cls: "status seen" }, [ring("var(--ink-3)"), "This kind, as big, on " + x.nights + " of " + n + " earlier days"]);
+  else line = el("span", { cls: "status seen" }, [ring("var(--ink-3)"), "No earlier days to compare"]);
+  box.appendChild(line);
+  if (x.nights === 0 && x.other_kind) box.appendChild(el("span", { cls: "status seen sub", text: x.other_kind + " had one as big, of another kind" }));
+  if (x.hourly) box.appendChild(el("span", { cls: "status seen sub", text: "Every hour at :" + pad2(x.hourly.minute) + " (" + x.hourly.count + " times)" }));
+  return box;
 }
 
 /* ---------- tooltip ---------- */
@@ -353,16 +369,22 @@ function hideTip() { tip.classList.remove("on"); }
 /* ---------- header ---------- */
 var inc = R.incidents, n = R.night_max.length, hist = R.baseline.kind === "history";
 var fresh = inc.filter(function (x) { return x.nights === 0; });
-document.getElementById("cluster").appendChild(el("span", null, ["Overnight report for ", el("b", { text: R.cluster })]));
+document.getElementById("cluster").appendChild(el("span", null, ["Anomaly report for ", el("b", { text: R.cluster })]));
 var head;
-if (!inc.length) head = hist ? "A quiet night: nothing unusual compared with the " + n + " earlier nights" : "No incident found";
-else if (hist && fresh.length) head = plural(fresh.length, "incident") + " unlike anything on the " + n + " earlier nights";
-else if (hist) head = "Nothing bigger than on earlier nights: " + plural(inc.length, "routine incident");
+if (!inc.length) head = hist ? "Quiet: nothing unusual compared with the " + n + " earlier days" : "No incident found";
+else if (hist && fresh.length) head = plural(fresh.length, "incident") + " unlike anything on the " + n + " earlier days";
+else if (hist) head = "Nothing new: " + plural(inc.length, "incident") + ", all of a kind seen on earlier days";
 else head = plural(inc.length, "incident") + " found";
 document.getElementById("headline").textContent = head;
-document.getElementById("subline").textContent = dateLabel(R.from) + ", " + hm(R.from) + " to " + hm(R.to) +
-  " (" + offsetLabel(R.from) + "). " + (hist ? "Compared with the same hours on " + R.baseline.days.join(", ") + "."
-  : "No earlier days in the logs: each moment is compared with the rest of the night.");
+/* the last moment of the window says which day it ends on (00:00 is still the day before) */
+var lastDay = new Date(ms(R.to) - 1000 + offsetMin(R.to) * 60e3).toISOString().slice(0, 10);
+var oneDay = lastDay === R.from.slice(0, 10);
+var range = oneDay ? dateLabel(R.from) + ", " + hm(R.from) + " to " + hm(R.to)
+  : dayShort(R.from) + " " + hm(R.from) + " to " + dateLabel(lastDay) + " " + hm(R.to);
+/* earlier days are named after the day their window ends, as the report folders are */
+document.getElementById("subline").textContent = range + " (" + offsetLabel(R.from) + "). " +
+  (hist ? "Compared with the same hours " + (oneDay ? "on " : "of the windows ending ") + R.baseline.days.join(", ") + "."
+  : "No earlier days in the logs: each moment is compared with the rest of the window.");
 document.title = R.cluster + ": " + head;
 
 /* ---------- night strip ---------- */
@@ -388,7 +410,7 @@ function drawStrip() {
   s.appendChild(sv("line", { x1: 0, x2: W, y1: base + .5, y2: base + .5, stroke: "var(--rule-strong)" }));
   var hour = 3600e3, first = Math.ceil(t0 / hour) * hour, every = span > 10 * hour ? 2 : 1;
   if (span < 2 * hour) { hour = 15 * 60e3; first = Math.ceil(t0 / hour) * hour; }
-  var offMin = (function () { var o = R.from.slice(19); if (o === "Z") return 0; return (o[0] === "-" ? -1 : 1) * (+o.slice(1, 3) * 60 + +o.slice(4, 6)); })();
+  var offMin = offsetMin(R.from);
   var k = 0;
   for (var v = first; v <= t1; v += hour, k++) {
     if (k % every) continue;
@@ -446,7 +468,7 @@ function drawStrip() {
   var keys = el("div");
   function key(color, text) { var i = el("i"); i.style.background = color; return el("span", { cls: "key" }, [i, text]); }
   keys.appendChild(key("var(--strip)", "unusual areas, no incident"));
-  keys.appendChild(key("var(--series)", "incident seen on earlier nights too"));
+  keys.appendChild(key("var(--series)", "incident of a kind seen on earlier days"));
   if (hist) keys.appendChild(key("var(--critical)", "incident not seen before"));
   cap.appendChild(keys);
   cap.appendChild(el("span", { text: "Bar height: areas unusual at once (tallest " + Math.max.apply(null, a) + "). Click a bracket to open it." }));
@@ -494,6 +516,7 @@ function lineChart(c, x0) {
   var wrap = el("div", { cls: "chart" });
   var peak = x0.metrics.filter(function (q) { return q.metric === c.metric; })[0];
   wrap.appendChild(el("h4", { text: c.metric }));
+  if (peak.also && peak.also.length) wrap.appendChild(el("p", { cls: "also", text: "same on " + peak.also.join(", ") }));
   wrap.appendChild(el("p", { cls: "peak" }, [el("b", { text: fmt(peak.value, c.unit) }), " at " + hm(peak.at) + ", usual " + fmt(peak.baseline, c.unit)]));
   var holder = el("div");
   wrap.appendChild(holder);
@@ -633,15 +656,25 @@ addTab("overview", "Overview", function (p) {
     { label: "When", get: function (x) { return hm(x.start) + " to " + hm(x.context.window[1]); } },
     { label: "Minutes", num: true, get: function (x) { return Math.round(x.minutes); } },
     { label: "Score", num: true, get: function (x) { return Math.round(x.score); } },
-    { label: "Compared with earlier nights", get: function (x) { return incidentStatus(x); } },
+    { label: "Compared with earlier days", get: function (x) { return incidentStatus(x); } },
     { label: "Areas at peak", num: true, get: function (x) { return x.peak_areas; } },
     { label: "Strongest signals", get: function (x) {
       var d = el("span"); x.metrics.slice(0, 3).forEach(function (q, i) { if (i) d.appendChild(el("br")); d.appendChild(document.createTextNode(q.metric + "  " + fmt(q.value, q.unit))); }); return d; } },
     { label: "", get: function (x) { return x.follows ? el("span", { cls: "tag soft", text: "after #" + x.follows.id }) : ""; }, blank: "" }
   ], { onrow: function (x) { select("incident-" + x.id); }, empty: "No incident: no moment where " + R.settings.min_areas + " or more areas were unusual together." }));
-  if (R.minor.length) s.appendChild(el("p", { cls: "note", text: "Also " + plural(R.minor.length, "minor blip") + " below score " + R.settings.min_score + ", not detailed: " + R.minor.map(function (m) { return hm(m.start); }).join(", ") + "." }));
+  if (R.minor.length) s.appendChild(el("p", { cls: "note", style: "margin-top:10px", text: "Also " + plural(R.minor.length, "minor blip") + " below score " + R.settings.min_score + ", not detailed: " + R.minor.map(function (m) { return hm(m.start); }).join(", ") + "." }));
+  if ((R.recurring || []).length) {
+    s = section(p, "Recurring", "Incidents and blips at the same minute of the hour: something scheduled (cron, a collector, a batch). One cause each, however many times it shows.");
+    s.appendChild(table(R.recurring, [
+      { label: "When", get: function (r) { return "Every hour at :" + pad2(r.minute); } },
+      { label: "Times", num: true, get: function (r) { return r.count + " in " + r.hours + " h"; } },
+      { label: "Seen at", get: function (r) { return r.times.map(hm).join(", "); } },
+      { label: "Incidents", get: function (r) {
+        var d = el("span"); r.incidents.forEach(function (id, i) { if (i) d.appendChild(document.createTextNode(", "));
+          d.appendChild(el("a", { href: "#incident-" + id, text: "#" + id })); }); return r.incidents.length ? d : "only minor blips"; } }]));
+  }
 
-  s = section(p, "Standing conditions", "True for the whole window, so no incident shows them. Worth a look even on a quiet night.");
+  s = section(p, "Standing conditions", "True for the whole window, so no incident shows them. Worth a look even when nothing else happened.");
   if (!R.standing.length) s.appendChild(el("p", { cls: "muted", text: "None found." }));
   else {
     var ul = el("ul", { cls: "notes" });
@@ -653,13 +686,13 @@ addTab("overview", "Overview", function (p) {
   }
 
   if (hist) {
-    s = section(p, "Drift", "Metrics that sat away from earlier nights for a large part of the window. Not incidents: often a different workload (weekday against weekend, a new job), sometimes a slow problem.");
+    s = section(p, "Drift", "Metrics that sat away from earlier days for a large part of the window. Not incidents: often a different workload (weekday against weekend, a new job), sometimes a slow problem.");
     s.appendChild(table(R.drift, [
       { label: "Metric", key: "metric" },
       { label: "", key: "direction" },
       { label: "Of the time", num: true, get: function (d) { return Math.round(d.share * 100) + "%"; } },
-      { label: "Tonight (median)", num: true, get: function (d) { return fmt(d.tonight, d.unit); } },
-      { label: "Earlier nights", num: true, get: function (d) { return fmt(d.baseline, d.unit); } },
+      { label: "This window (median)", num: true, get: function (d) { return fmt(d.tonight, d.unit); } },
+      { label: "Earlier days", num: true, get: function (d) { return fmt(d.baseline, d.unit); } },
       { label: "Longest stretch", get: function (d) { return hm(d.longest_from) + " to " + hm(d.longest_to); } }
     ], { empty: "No metric drifted." }));
   }
@@ -707,7 +740,7 @@ function buildIncident(p, x) {
   if (c.errors.length) lead.push("Some monitoring queries failed in this window: see the last section.");
   if (lead.length) p.appendChild(el("div", { cls: "callout" + (newRun.length ? "" : " plain") }, lead.map(function (t) { return el("p", { text: t, style: "margin:2px 0" }); })));
 
-  var s = section(p, "Signals", "The most unusual metrics, at most three per area. The shaded column is the incident; the grey band is what earlier nights (or the rest of tonight) usually reached at that time.");
+  var s = section(p, "Signals", "The most unusual metrics, at most three per area. The shaded column is the incident; the grey band is what earlier days (or the rest of this window) usually reached at that time.");
   var lg = el("div", { cls: "legend" });
   function lkey(text, style) { var i = el("i", { cls: "k" }); i.style.cssText = "display:inline-block;width:16px;" + style; return el("span", null, [i, text]); }
   lg.appendChild(lkey("value", "border-top:2px solid var(--series)"));
@@ -722,7 +755,8 @@ function buildIncident(p, x) {
   more.appendChild(el("summary", null, [el("h3", { text: "All unusual metrics" }), el("span", { cls: "muted", text: String(x.metrics.length) })]));
   var body = el("div", { cls: "body" });
   body.appendChild(table(x.metrics, [
-    { label: "Metric", key: "metric" }, { label: "Area", get: function (q) { return areaName(q.area); } },
+    { label: "Metric", get: function (q) { return q.metric + (q.also && q.also.length ? " (same on " + q.also.join(", ") + ")" : ""); } },
+    { label: "Area", get: function (q) { return areaName(q.area); } },
     { label: "Peak at", get: function (q) { return hms(q.at); } },
     { label: "Value", num: true, get: function (q) { return fmt(q.value, q.unit); } },
     { label: "Usual", num: true, get: function (q) { return fmt(q.baseline, q.unit); } },
@@ -794,7 +828,7 @@ function buildIncident(p, x) {
     ctx(d[1], plural(c[d[0]].length, "row"), table(c[d[0]], d[2].map(function (k) { return { label: k[1], key: k[0], blank: "" }; })), false);
   });
 }
-function offMs() { var o = R.from.slice(19); if (o === "Z") return 0; return (o[0] === "-" ? -1 : 1) * (+o.slice(1, 3) * 60 + +o.slice(4, 6)) * 60e3; }
+function offMs() { return offsetMin(R.from) * 60e3; }
 
 /* guide */
 addTab("guide", "How to read this", function (p) {
@@ -803,26 +837,27 @@ addTab("guide", "How to read this", function (p) {
   function para(t) { g.appendChild(el("p", { text: t })); }
   function list(items, ordered) { var l = el(ordered ? "ol" : "ul"); items.forEach(function (t) { l.appendChild(el("li", { text: t })); }); g.appendChild(l); }
   g.appendChild(el("h2", { text: "How to read this report" }));
-  para("This page compares the night's monitoring data with what is normal for this server, and points at the moments that were not. It does not know your application: it tells you where to look, and shows the evidence it found there.");
+  para("This page compares the window's monitoring data with what is normal for this server, and points at the moments that were not. It does not know your application: it tells you where to look, and shows the evidence it found there.");
   h("Where to start");
   list([
-    "Read the headline and the night strip at the top. Red brackets are incidents bigger than anything on the earlier nights: start with those.",
+    "Read the headline and the strip at the top. Red brackets are incidents of a kind and size not seen on the earlier days: start with those.",
     "Open the incident's tab. The charts show what moved and by how much against the usual range.",
     "Then read What was running. Statements marked new were first seen by pg_stat_statements during the incident: ad hoc or first-time SQL is the most common cause of a one-off incident.",
     "Check the tables section: a sudden burst of updated or deleted rows usually names the table and the job.",
-    "Finally, read Standing conditions on the Overview. They don't show up as incidents because they lasted all night, but they are often the more important finding."
+    "Finally, read Standing conditions on the Overview. They don't show up as incidents because they lasted the whole window, but they are often the more important finding."
   ], true);
   h("Words used here");
   var dl = el("dl");
   [["Metric", "One measured number, for example WAL bytes per second or disk read latency. Counters are turned into per second rates."],
-   ["Area", "A group of related metrics, for example Disks (iostat), WAL or Checkpointer. One checkpoint moves several checkpointer metrics; it still counts as one area."],
-   ["Usual and usual range", hist ? "For each time of day, what the same hours (±" + R.baseline.pool + ") on the earlier nights reached: the median, and the range most nights stayed inside. Tonight's own surroundings (±" + R.baseline.local + ") are checked too, so a level that held all night is reported as drift, not as an incident." : "The median of the surrounding ±" + R.baseline.local + " of tonight. With no earlier nights, a condition that lasted the whole window looks normal."],
-   ["Unusual", "A metric is unusual when it is at least " + R.settings.z + " times its normal spread away from the usual value, and the change is big enough to matter (for example at least 2 ms of disk latency, 1 MB/s of writes, or one more waiting session)." + (R.baseline.calibrated ? " Each metric is calibrated on the earlier nights, so metrics that are bursty every night need a bigger jump." : "")],
+   ["Area", "One part of the system, for example Disk I/O, CPU and run queue, Memory, Sessions, Locks, WAL or Checkpointer. Checks that see the same event from different sides are one area: a burst of writes shows in iostat, in vmstat and in the kernel's page counters, and counts once. The same measurement on a stacked device (a volume and the disk under it) is shown once, with a “same on” note."],
+   ["Usual and usual range", hist ? "For each time of day, what the same hours (±" + R.baseline.pool + ") on the earlier days reached: the median, and the range most days stayed inside. This window's own surroundings (±" + R.baseline.local + ") are checked too, so a level that held the whole window is reported as drift, not as an incident." : "The median of the surrounding ±" + R.baseline.local + " of this window. With no earlier days, a condition that lasted the whole window looks normal."],
+   ["Unusual", "A metric is unusual when it is at least " + R.settings.z + " times its normal spread away from the usual value, and the change is big enough to matter (for example at least 2 ms of disk latency, 1 MB/s of writes, or one more waiting session)." + (R.baseline.calibrated ? " Each metric is calibrated on the earlier days, so metrics that are bursty every day need a bigger jump." : "")],
    ["Incident", "A moment when " + R.settings.min_areas + " or more areas were unusual together, or fewer with an extreme metric. Moments close together are joined."],
    ["Score", "How broad and how strong an incident was: for each area, its three most unusual metrics count 1 (just unusual) to 3 (three times the threshold or more). A long incident does not score higher just for lasting longer."],
-   ["Earlier nights", "Each earlier night is scored the same way against the others. “As big on 2 of 4 earlier nights” means two of them had an incident at least this big somewhere in the same hours: probably routine. “Not seen before” means none did."],
-   ["Drift", "A metric that was away from earlier nights for a large part of the window: a different workload or a slow change, not a moment."],
-   ["Standing condition", "Something true for the whole window that is worth fixing whatever happened tonight: long open transactions, swap in use, replication slots holding WAL, failing dba.state checks."]
+   ["Earlier days", "Each earlier day is scored the same way against the others, and its incidents are compared with this one. Two incidents are the same kind when they share at least half of their areas. “At this time on 3 of 4 earlier days” means three of them had the same kind, at least half as big, within " + (R.baseline.near || "30min") + " of the same time of day: a daily job. “This kind, as big, on 2 of 4” means two had the same kind about as big at another time: probably routine. “Not seen before” means none had either, even if some had a bigger incident of another kind."],
+   ["Recurring", "Incidents and minor blips at the same minute of the hour, in at least 40% of the hours of the window: one scheduled cause, listed once on the Overview."],
+   ["Drift", "A metric that was away from earlier days for a large part of the window: a different workload or a slow change, not a moment."],
+   ["Standing condition", "Something true for the whole window that is worth fixing whatever else happened: long open transactions, swap in use, replication slots holding WAL, failing dba.state checks."]
   ].forEach(function (d) { dl.appendChild(el("dt", { text: d[0] })); dl.appendChild(el("dd", { text: d[1] })); });
   g.appendChild(dl);
   h("Limits to keep in mind");
@@ -831,7 +866,7 @@ addTab("guide", "How to read this", function (p) {
     "Sessions are sampled every few seconds. A statement shorter than that can be missed in What was running, but it will still be in pg_stat_statements.",
     "Values on the charts are per " + R.settings.step + " averages of the raw samples, so a single 5-second spike looks lower than the raw sample.",
     "The monitoring daemon's own figures are shown as they are. For example a logical replication subscriber can report a negative replay lag.",
-    hist ? "Earlier nights used: " + R.baseline.days.join(", ") + ". If one of them was itself unusual (a holiday, an outage), comparisons are weaker." : "With earlier days in the log directory, rerun with history to compare against normal nights."
+    hist ? "Earlier days used (named after the day their window ends): " + R.baseline.days.join(", ") + ". If one of them was itself unusual (a holiday, an outage), comparisons are weaker." : "With earlier days in the log directory, rerun with history to compare against normal days."
   ]);
   h("Settings of this run");
   para("Unusual at score " + R.settings.z + ", extreme at " + R.settings.z_strong + ", incident with " + R.settings.min_areas + " areas, grid of " + R.settings.step + ", minor below score " + R.settings.min_score + ". " + R.n_metrics + " metrics, " + R.points + " points. Generated in " + R.runtime_s + " s by sysmon_anomaly.py; the same data is in incidents.json, metrics.csv and zscores.csv next to this file.");
@@ -864,7 +899,7 @@ window.addEventListener("resize", function () { clearTimeout(rt); rt = setTimeou
 def write(report, path):
     data = json.dumps(report, separators=(",", ":"), allow_nan=False)
     data = data.replace("</", "<\\/").replace("<!--", "<\\!--")
-    title = html.escape("%s overnight report" % report.get("cluster", ""))
+    title = html.escape("%s anomaly report" % report.get("cluster", ""))
     out = TEMPLATE.replace("__TITLE__", title).replace("__DATA__", data)
     with open(path, "w", encoding="utf-8") as f:
         f.write(out)

@@ -1,22 +1,22 @@
 # What happened on main: 2026-11-30 02:00 to 2026-11-30 04:00
 
-- Baseline: tonight's own ±1h (no earlier days in the logs). A condition that lasted the whole window looks normal: see *Standing conditions*.
+- Baseline: this window's own ±1h (no earlier days in the logs). A condition that lasted the whole window looks normal: see *Standing conditions*.
 - 77 metrics, a point every 15s. A metric is unusual at score >= 5 and when the change is big enough to matter; an incident needs 3+ areas unusual at once (or fewer, with extreme values).
 
 ## Incidents
 
 | # | from | min | score | at peak |  | strongest |
 |---|---|---|---|---|---|---|
-| 1 | 02:46 | 2 | 46 | 23 metrics, 7 areas |  | ash.max_query_s 125 s, instance.oldest_query_s 130 s, wal.wal_fpi/s 721/s |
+| 1 | 02:46 | 2 | 44 | 23 metrics, 7 areas |  | ash.max_query_s 125 s, instance.oldest_query_s 130 s, wal.wal_fpi/s 721/s |
 | 2 | 03:30 | 3 | 21 | 9 metrics, 4 areas |  | iostat[nvme*].rkB/s 62.1 MB/s, database_stats[shop].blks_read/s 25.3k/s, checkpointer.buffers_alloc/s 3086/s |
 
-Score: per area, its three most unusual metrics, each 1 to 3; it grows with breadth and strength, not with duration.
+Score: per area, its three most unusual metrics, each 1 to 3; it grows with breadth and strength, not with duration. An area is one part of the system (disk, cpu, memory, sessions, locks, WAL ...): a burst of writes seen by iostat, vmstat and the kernel counters is one area.
 
 ## Standing conditions
 
 - **Transactions open for more than 10 minutes: 1 session(s).** Longest per application: report-exporter / reports: 1 session(s), up to 270 min. An open transaction holds back vacuum for every table.
-- **Idle in transaction for more than 10 minutes without a statement: 1 session(s).** Per application: report-exporter / reports: 1 session(s), up to 280 min.
 - **dba.state check 17 "Streaming standbys connected" is ALERT.** In 488 of 488 samples (100%); last value 0.
+- **Idle in transaction for more than 10 minutes without a statement: 1 session(s).** Per application: report-exporter / reports: 1 session(s), up to 280 min.
 
 ## Incident 1: 02:46 to 02:49
 
@@ -30,7 +30,6 @@ Score: per area, its three most unusual metrics, each 1 to 3; it grows with brea
 | instance.lsn_bytes/s | 02:47 | 4.6 MB/s | 9.1 kB/s | +50 |
 | wal.wal_bytes/s | 02:48 | 4.5 MB/s | 11.1 kB/s | +50 |
 | database_stats[shop].tup_updated/s | 02:47 | 868/s | 4/s | +50 |
-| wal.wal_records/s | 02:47 | 15.7k/s | 85.4/s | +50 |
 | checkpointer.buffers_alloc/s | 02:47 | 3086/s | 80.5/s | +49 |
 | database_stats[shop].active_time/s | 02:48 | 7955 ms/s | 902 ms/s | +45 |
 | iostat[nvme*].wkB/s | 02:48 | 5.9 MB/s | 714.7 kB/s | +44 |
@@ -39,6 +38,7 @@ Score: per area, its three most unusual metrics, each 1 to 3; it grows with brea
 | database_stats[shop].blks_read/s | 02:48 | 9323/s | 302/s | +18 |
 | loadavg.load1 | 02:47 | 5.70 | 1.61 | +15 |
 | instance.active | 02:47 | 10 | 2 | +11 |
+| ash.event[Lock:transactionid] | 02:47 | 7 | 0 | +5 |
 
 ### Statements seen running (full_activity)
 

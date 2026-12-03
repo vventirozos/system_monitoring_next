@@ -1,26 +1,28 @@
 # What happened on main: 2026-11-30 00:00 to 2026-11-30 08:00
 
-- Baseline: the same time of day (±15min) on 4 earlier days (Sun Nov 29, Sat Nov 28, Fri Nov 27, Thu Nov 26), each metric calibrated on those days, and tonight's own ±1h.
+- Baseline: the same time of day (±15min) on 4 earlier days (windows ending Sun Nov 29, Sat Nov 28, Fri Nov 27, Thu Nov 26), each metric calibrated on those days, and this window's own ±1h.
 - 77 metrics, a point every 1min. A metric is unusual at score >= 5 and when the change is big enough to matter; an incident needs 3+ areas unusual at once (or fewer, with extreme values).
 
 ## Incidents
 
-**1 incident bigger than anything on the 4 earlier nights: #1 at 02:46.**
+**1 incident unlike anything on the 4 earlier days: #1 at 02:46.**
 
-| # | from | min | score | at peak | earlier nights with one as big |  | strongest |
+| # | from | min | score | at peak | seen before |  | strongest |
 |---|---|---|---|---|---|---|---|
-| 1 | 02:46 | 3 | 46 | 23 metrics, 6 areas | 0/4 |  | checkpointer.buffers_alloc/s 3082/s, wal.wal_records/s 15.7k/s, iostat[nvme*].wkB/s 5.8 MB/s |
-| 2 | 03:30 | 2 | 15 | 3 metrics, 2 areas | 1/4 |  | database_stats[shop].blks_read/s 25.3k/s, iostat[nvme*].r/s 941/s, iostat[nvme*].rkB/s 62.1 MB/s |
+| 1 | 02:46 | 3 | 42 | 23 metrics, 6 areas | **not seen on the 4 earlier days** |  | checkpointer.buffers_alloc/s 3082/s, wal.wal_records/s 15.7k/s, iostat[nvme*].wkB/s 5.8 MB/s |
+| 2 | 03:30 | 2 | 15 | 3 metrics, 2 areas | at this time on 3 of 4 earlier days |  | database_stats[shop].blks_read/s 25.3k/s, iostat[nvme*].r/s 941/s, iostat[nvme*].rkB/s 62.1 MB/s |
 
-Score: per area, its three most unusual metrics, each 1 to 3; it grows with breadth and strength, not with duration. *Earlier nights with one as big*: how many earlier nights, scored the same way, had an incident at least this big. 0 = never seen before.
+Score: per area, its three most unusual metrics, each 1 to 3; it grows with breadth and strength, not with duration. An area is one part of the system (disk, cpu, memory, sessions, locks, WAL ...): a burst of writes seen by iostat, vmstat and the kernel counters is one area. *Seen before*: the earlier days are scored the same way; an incident of theirs is the same kind when it shares at least half of the areas, and counts when it was about as big (80% of the score) at any time, or at least half as big at the same time of day.
 
 ## Standing conditions
 
 - **Transactions open for more than 10 minutes: 1 session(s).** Longest per application: report-exporter / reports: 1 session(s), up to 510 min. An open transaction holds back vacuum for every table.
-- **Idle in transaction for more than 10 minutes without a statement: 1 session(s).** Per application: report-exporter / reports: 1 session(s), up to 520 min.
 - **dba.state check 17 "Streaming standbys connected" is ALERT.** In 1920 of 1920 samples (100%); last value 0.
+- **Idle in transaction for more than 10 minutes without a statement: 1 session(s).** Per application: report-exporter / reports: 1 session(s), up to 520 min.
 
 ## Incident 1: 02:46 to 02:49
+
+Areas: checkpointer, database_stats, disk, locks, sessions, wal. Seen before: **not seen on the 4 earlier days**.
 
 ### Unusual metrics
 
@@ -37,10 +39,10 @@ Score: per area, its three most unusual metrics, each 1 to 3; it grows with brea
 | database_stats[shop].active_time/s | 02:47 | 7928 ms/s | 903 ms/s | +50 |
 | database_stats[shop].tup_updated/s | 02:48 | 868/s | 4/s | +50 |
 | database_stats[shop].blks_read/s | 02:48 | 9306/s | 300/s | +50 |
-| instance.lsn_bytes/s | 02:47 | 4.6 MB/s | 9.0 kB/s | +50 |
 | instance.oldest_query_s | 02:48 | 105 s | 0.16 s | +50 |
 | ash.busy | 02:48 | 8.50 | 0.75 | +20 |
-| instance.active | 02:47 | 8.67 | 2 | +17 |
+| instance.waiting_lock | 02:47 | 7 | 0 | +5 |
+| ash.wait[Lock] | 02:47 | 7 | 0 | +5 |
 
 ### Statements seen running (full_activity)
 
@@ -85,6 +87,8 @@ _Time is added when a call ends: a long call counts in full here if it ended her
 | order_events | 7304 | 7304 | 0 | 0 | 0 | 900 | 2026-11-29 05:00:31+00 |
 
 ## Incident 2: 03:30 to 03:32
+
+Areas: database_stats, disk. Seen before: at this time on 3 of 4 earlier days.
 
 ### Unusual metrics
 

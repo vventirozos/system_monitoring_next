@@ -12,12 +12,16 @@ scores every point:
     at once, so that a level that held all night is reported as drift, not as an
     incident. With 3+ earlier days each metric is calibrated: the earlier days are
     scored the same way and bursty metrics (checkpoint fsyncs, page faults) are
-    discounted. Each incident is compared with the biggest incident of every
-    earlier night ("earlier nights with one as big: 0/5" = never seen before).
+    discounted. Each incident is compared with the incidents of every earlier
+    day: the same kind (half of the areas shared), about as big or at the same
+    time of day. None = not seen before. Incidents at the same minute of every
+    hour are reported as one recurring pattern.
   self mode (no history): each point against tonight's own +-1h.
 
-An incident is a moment when 3+ areas (iostat, ash, checkpointer, memory ...) are
-unusual at once, or 2 with one extreme metric, or 2 extreme metrics of one area.
+An incident is a moment when 3+ areas (disk, cpu, memory, sessions, locks, WAL,
+checkpointer ...: see AREAS) are unusual at once, or 2 with one extreme metric, or
+2 extreme metrics of one area. Checks that see one event from different sides
+(iostat, vmstat bo, pgpgout) are one area.
 A metric counts as unusual only when the change is also big enough to matter
 (MIN_CHANGE: e.g. 2 ms of disk latency, 1 MB/s, one waiting session). Incidents
 are scored by breadth and strength, not duration. For each, the report pulls what
@@ -911,8 +915,7 @@ def incident_score(z, s, e, zthr):
     if peak.empty:
         return 0.0
     w = (peak / zthr).clip(upper=3)
-    fam = pd.Series([family(c) for c in w.index], index=w.index)
-    return float(w.groupby(fam).apply(lambda x: x.nlargest(3).sum()).sum())
+    return float(w.groupby(areas_of(w.index)).apply(lambda x: x.nlargest(3).sum()).sum())
 
 
 def drift(z_hist, m, med, zthr, n=20):
@@ -935,15 +938,15 @@ def drift(z_hist, m, med, zthr, n=20):
             if cur > best:
                 best, best_end = cur, j
         tonight, base = float(np.nanmedian(m[c].to_numpy())), float(np.nanmedian(med[c].to_numpy()))
-        rows.append({"metric": c, "area": family(c), "unit": unit(c), "direction": "higher" if sign > 0 else "lower",
+        rows.append({"metric": c, "area": area(c), "unit": unit(c), "direction": "higher" if sign > 0 else "lower",
                      "share": share, "tonight": tonight, "baseline": base,
                      "ratio": tonight / base if base else None,
                      "longest_from": z_hist.index[best_end - best + 1], "longest_to": z_hist.index[best_end],
                      "median_z": float(np.nanmedian(np.abs(col[hit])))})
     rows.sort(key=lambda r: -(r["share"] * min(r["median_z"], 20)))
     out, fam = [], {}
-    for r in rows:                                # at most 3 per family
-        f = family(r["metric"])
+    for r in rows:                                # at most 3 per area
+        f = r["area"]
         if fam.get(f, 0) < 3:
             fam[f] = fam.get(f, 0) + 1
             out.append(r)
@@ -951,12 +954,12 @@ def drift(z_hist, m, med, zthr, n=20):
 
 
 def find_incidents(z, zthr, zstrong, min_areas, gap):
-    """Moments where min_areas different families (iostat, checkpointer, ash ...) were
-    unusual at once, or one fewer when one metric was extreme, or two metrics of one
-    family were extreme. Metrics of one family move together (a checkpoint is
-    write_time, sync_time and fsyncs): counted once."""
+    """Moments where min_areas different areas (disk, checkpointer, sessions ...: see
+    AREAS) were unusual at once, or one fewer when one metric was extreme, or two
+    metrics of one area were extreme. Metrics of one area move together (a checkpoint
+    is write_time, sync_time and fsyncs): counted once."""
     a = z.abs()
-    fam = pd.Series([family(c) for c in z.columns], index=z.columns)
+    fam = areas_of(z.columns)
     areas = (a >= zthr).T.groupby(fam).any().T.sum(axis=1)
     strong_in_one = (a >= zstrong).T.groupby(fam).sum().T.max(axis=1)     # e.g. waiting_lock and waiting_lwlock
     flagged = (areas >= min_areas) | ((areas >= max(1, min_areas - 1)) & (a.max(axis=1) >= zstrong)) \
@@ -972,17 +975,76 @@ def find_incidents(z, zthr, zstrong, min_areas, gap):
 
 
 def family(metric):
+    """The check a metric comes from."""
     return re.split(r"[.\[]", metric, 1)[0]
 
 
+# One physical event must count once. A burst of writes shows in iostat, vmstat (bo),
+# the kernel counters (pgpgout) and the D state processes; a checkpoint in checkpointer
+# and in pg_stat_io's checkpointer rows. An area is what an incident's breadth is
+# counted in: the checks that see the same thing from different sides are one area.
+# Database and operating system stay apart: both moving is two witnesses, not one.
+# (first match wins; a metric that matches nothing is the area of its own check)
+AREAS = [
+    (r"^(iostat\[|dstate\.|psi\[io,|vmstat\.(bi|bo|wa|b)$|vmstat_counters\.pgpg(in|out)/s$"
+     r"|cpu\.(iowait_pct|procs_blocked)$)", "disk"),
+    (r"^(cpu\.|loadavg\.|psi\[cpu,|vmstat\.(r|us|sy|st|in|cs)$)", "cpu"),
+    (r"^(mem\.|mem_private\.|numa\[|psi\[memory,|vmstat\.(si|so)$|vmstat_counters\.)", "memory"),
+    (r"^(netdev\[|tcp\.|sockets\.)", "network"),
+    (r"^(checkpointer\.|io\[(checkpointer|background writer),)", "checkpointer"),
+    (r"^(wal\.|instance\.lsn_bytes/s$)", "wal"),
+    (r"^(lock_totals\.|lock_tree\.|instance\.waiting_lock$|ash\.wait\[Lock\]$|ash\.event\[Lock:)", "locks"),
+    (r"^(instance\.|ash\.|conn_count\[|pg_processes\[)", "sessions"),
+    (r"^(slots\[|slot_stats\[|replication\[)", "replication"),
+    (r"^(vacuum_progress\.|progress\[)", "maintenance"),
+]
+_AREA_RE = [(re.compile(p), a) for p, a in AREAS]
+_area = {}
+
+
+def area(metric):
+    if metric not in _area:
+        _area[metric] = next((a for rx, a in _AREA_RE if rx.search(metric)), family(metric))
+    return _area[metric]
+
+
+def areas_of(columns):
+    return pd.Series([area(c) for c in columns], index=columns)
+
+
+KEYED_RE = re.compile(r"^(\w+)\[(.*)\]\.(.+)$")
+
+
+def same_signal(m, a, b, s, e, around=30):
+    """The same measurement seen twice: one column of two keys of a check (wkB/s of
+    dm-0 and of the disk under it) that moved together and reached the same value."""
+    ka, kb = KEYED_RE.match(a), KEYED_RE.match(b)
+    if not ka or not kb or ka.group(1, 3) != kb.group(1, 3):
+        return False
+    i, j = m.index.get_loc(s), m.index.get_loc(e)
+    w = m.iloc[max(0, i - around):j + around + 1]
+    x, y = w[a], w[b]
+    hi = max(x.abs().max(), y.abs().max())
+    if not hi or pd.isna(hi) or (x - y).abs().max() > 0.1 * hi:
+        return False
+    r = x.corr(y)
+    return bool(r > 0.98)
+
+
 def top_metrics(z, m, med, s, e, zthr, n=15, per_family=3):
-    """The unusual metrics of an incident, strongest first, at most per_family per area."""
+    """The unusual metrics of an incident, strongest first, at most per_family per area.
+    The same measurement on a second device (see same_signal) is not listed again: it
+    is named in 'also' of the first."""
     w = z.loc[s:e]
     peak = w.abs().max()
     peak = peak[peak >= zthr].sort_values(ascending=False)
     out, fam = [], {}
     for c in peak.index:
-        f = family(c)
+        f = area(c)
+        twin = next((o for o in out if o["area"] == f and same_signal(m, o["metric"], c, s, e)), None)
+        if twin is not None:
+            twin.setdefault("also", []).append(c)
+            continue
         if fam.get(f, 0) >= per_family:
             continue
         fam[f] = fam.get(f, 0) + 1
@@ -995,6 +1057,72 @@ def top_metrics(z, m, med, s, e, zthr, n=15, per_family=3):
                     "baseline": float(med.at[t, c]) if not pd.isna(med.at[t, c]) else None})
         if len(out) >= n:
             break
+    return out
+
+
+# --------------------------------------------------------------------------
+# Is it new? Each incident against the incidents of the earlier days
+# --------------------------------------------------------------------------
+AS_BIG = 0.8        # an earlier incident is "as big" from this share of the score
+SAME_TIME = 0.5     # ... and at the same time of day from this share: the daily job
+
+
+def describe(z, s, e, zthr):
+    """An incident as the comparison needs it: when, how big, which areas."""
+    peak = z.loc[s:e].abs().max()
+    return {"start": s, "end": e, "score": incident_score(z, s, e, zthr),
+            "areas": sorted(set(area(c) for c in peak[peak >= zthr].index))}
+
+
+def same_kind(a, b):
+    """At least half of the areas of both are shared."""
+    a, b = set(a), set(b)
+    return bool(a and b) and len(a & b) >= 0.5 * len(a | b)
+
+
+def compare(x, earlier, near):
+    """x against the incidents of each earlier day (on today's grid: the same time of
+    day is the same index). Counts of days:
+      nights      had this kind of incident: about as big at any time, or at least
+                  half as big at the same time of day (+-near). 0 = not seen before
+      same_time   ... the second of those: it comes back at this time
+      other_kind  had an incident as big, but of another kind (other areas)"""
+    out = {"nights": 0, "same_time": 0, "other_kind": 0}
+    for day in earlier:
+        kind = [y for y in day if same_kind(x["areas"], y["areas"])]
+        at = any(y["score"] >= SAME_TIME * x["score"] and y["start"] <= x["end"] + near
+                 and y["end"] >= x["start"] - near for y in kind)
+        big = any(y["score"] >= AS_BIG * x["score"] for y in kind)
+        out["same_time"] += at
+        out["nights"] += at or big
+        out["other_kind"] += not (at or big) and any(y["score"] >= AS_BIG * x["score"] for y in day)
+    return out
+
+
+def hourly(found, start, end, step):
+    """Incidents that come at the same minute of the hour (+-1 step): a job from cron.
+    A pattern needs 3 of them, in at least 40% of the hours of the window. Returns
+    [{"minute", "count", "hours", "members": [incidents]}], the biggest pattern first;
+    an incident belongs to one pattern."""
+    hours = (end - start).total_seconds() / 3600
+    need = max(3, int(math.ceil(0.4 * hours)))
+    tol = max(60.0, step.total_seconds())
+    left = [(x, (x["start"].timestamp() + (TZ.utcoffset(None).total_seconds() if TZ else 0)) % 3600)
+            for x in found]
+    out = []
+    while len(left) >= need:
+        best = []
+        for _, p in left:
+            got = [(x, q) for x, q in left if min(abs(q - p), 3600 - abs(q - p)) <= tol]
+            if len(got) > len(best):
+                best = got
+        if len({int(x["start"].timestamp() // 3600) for x, _ in best}) < need:
+            break
+        ph = sorted(q for _, q in best)[len(best) // 2]              # the median minute
+        best_ids = {id(x) for x, _ in best}
+        left = [(x, q) for x, q in left if id(x) not in best_ids]
+        out.append({"minute": int(round(ph / 60)) % 60, "count": len(best), "hours": int(round(hours)),
+                    "members": sorted((x for x, _ in best), key=lambda x: x["start"])})
     return out
 
 
@@ -1529,7 +1657,7 @@ def analyse(args, logs, start, end):
     local = max(3, int(pd.Timedelta(args.local) / step) | 1)
     smed, sscale, snz = baseline_self(m, local)
     z_self = score(m, smed, sscale, snz, args.z)
-    drifted, night_max, calibrated = [], [], False
+    drifted, night_max, earlier, calibrated = [], [], [], False
     if len(days) >= 2:
         kind = "history"
         pool = max(1, int(pd.Timedelta(args.pool) / step))
@@ -1542,11 +1670,11 @@ def analyse(args, logs, start, end):
         if factor is not None:
             z = z / factor
             calibrated = True
-            # the biggest incident of each earlier night, found and scored the same way
+            # the incidents of each earlier day, found and scored the same way
             for dz in day_z:
-                sc = [incident_score(dz, a, b, args.z)
-                      for a, b in find_incidents(dz, args.z, args.z_strong, args.min_areas, 2 * step)]
-                night_max.append(max(sc, default=0.0))
+                earlier.append([describe(dz, a, b, args.z)
+                                for a, b in find_incidents(dz, args.z, args.z_strong, args.min_areas, 2 * step)])
+                night_max.append(max((y["score"] for y in earlier[-1]), default=0.0))
         missing = med.isna()
         band_lo = lower.where(~missing, smed - args.z * sscale)
         band_hi = upper.where(~missing, smed + args.z * sscale)
@@ -1558,17 +1686,22 @@ def analyse(args, logs, start, end):
 
     # ---- incidents
     found = []
+    fam = areas_of(z.columns)
+    near = max(2 * pd.Timedelta(args.pool), pd.Timedelta(minutes=15))
     for s, e in find_incidents(z, args.z, args.z_strong, args.min_areas, 2 * step):
-        w = z.loc[s:e].abs()
-        fam = pd.Series([family(c) for c in z.columns], index=z.columns)
-        unusual = w >= args.z
-        sc = incident_score(z, s, e, args.z)
-        found.append({"start": s, "end": e, "score": sc,
-                      "metrics": top_metrics(z, m, med, s, e, args.z),
-                      "peak_metrics": int(unusual.sum(axis=1).max()),
-                      "peak_areas": int(unusual.T.groupby(fam).any().T.sum(axis=1).max()),
-                      "areas": sorted(set(fam[unusual.any()].tolist())),
-                      "nights": sum(1 for x in night_max if x >= sc) if night_max else None})
+        unusual = z.loc[s:e].abs() >= args.z
+        x = describe(z, s, e, args.z)
+        x.update({"metrics": top_metrics(z, m, med, s, e, args.z),
+                  "peak_metrics": int(unusual.sum(axis=1).max()),
+                  "peak_areas": int(unusual.T.groupby(fam).any().T.sum(axis=1).max())})
+        x.update(compare(x, earlier, near) if night_max else {"nights": None})
+        found.append(x)
+    # the same minute of every hour: said once, not once per hour
+    recurring = []
+    for k, pat in enumerate(hourly(found, m.index[0], m.index[-1] + step, step)):
+        for x in pat["members"]:
+            x["hourly"] = {"pattern": k, "minute": pat["minute"], "count": pat["count"]}
+        recurring.append(pat)
     minor = [x for x in found if x["score"] < args.min_score]
     found = [x for x in found if x["score"] >= args.min_score]
     found.sort(key=lambda i: -i["score"])
@@ -1587,6 +1720,7 @@ def analyse(args, logs, start, end):
     s0, e0 = m.index[0].timestamp() - pad, m.index[-1].timestamp() + stepsec
     runs = logs.read("_daemon", "runs", s0, e0, cache=True)
     st_notes, chronic = standing(logs, s0, e0, runs, args.cluster)
+    st_notes.sort(key=lambda n: n["severity"] != "warning")          # what to act on first
     used = {c for _, c, _ in METRICS} | {"ash", "pgss_top", "pgss_all", "pgss_text", "lock_tree", "full_activity",
                                          "table_stats", "vacuum_progress", "progress", "temp_files", "dbstate",
                                          "dstate", "int_overflow", "sequence_exhaustion", "settings", "alerts_missing"}
@@ -1628,7 +1762,6 @@ def analyse(args, logs, start, end):
         x["minutes"] = (x["end"] - x["start"] + step).total_seconds() / 60
 
     # ---- timeline: areas and metrics unusual per point
-    fam = pd.Series([family(c) for c in z.columns], index=z.columns)
     unusual = z.abs() >= args.z
     tl = {"t": [iso(v) for v in z.index], "metrics": unusual.sum(axis=1).astype(int).tolist(),
           "areas": unusual.T.groupby(fam).any().T.sum(axis=1).astype(int).tolist()}
@@ -1651,12 +1784,18 @@ def analyse(args, logs, start, end):
         "cluster": args.cluster, "from": iso(m.index[0]), "to": iso(m.index[-1] + step),
         "generated": iso(pd.Timestamp.now(tz="UTC")),
         "baseline": {"kind": kind, "days": day_names, "pool": fmt_dur(args.pool),
-                     "local": fmt_dur(pd.Timedelta(args.local) / 2), "calibrated": calibrated},
+                     "local": fmt_dur(pd.Timedelta(args.local) / 2), "calibrated": calibrated,
+                     "near": fmt_dur(near)},
         "settings": {"z": args.z, "z_strong": args.z_strong, "min_areas": args.min_areas, "step": fmt_dur(step),
                      "min_score": args.min_score},
         "n_metrics": int(m.shape[1]), "points": int(len(m)),
         "night_max": night_max,
-        "incidents": found, "minor": [{"start": x["start"], "score": x["score"]} for x in minor],
+        "incidents": found,
+        "minor": [{"start": x["start"], "score": x["score"], "areas": x["areas"],
+                   **({"hourly": x["hourly"]} if "hourly" in x else {})} for x in minor],
+        "recurring": [{"minute": p["minute"], "count": p["count"], "hours": p["hours"],
+                       "times": [x["start"] for x in p["members"]],
+                       "incidents": [x["id"] for x in p["members"] if "id" in x]} for p in recurring],
         "timeline": tl, "drift": drifted,
         "standing": st_notes,
         "quality": {"failed": failed, "gaps": gaps, "daemon_runs": not runs.empty},
@@ -1675,17 +1814,35 @@ def hm(s):
     return s[11:16]
 
 
+def seen_before(x, n):
+    """The comparison with the earlier days, in words (the HTML report says the same)."""
+    if x.get("nights") is None:
+        return "-"
+    if x.get("same_time"):
+        s = "at this time on %d of %d earlier days" % (x["same_time"], n)
+    elif x["nights"]:
+        s = "this kind, as big, on %d of %d earlier days" % (x["nights"], n)
+    else:
+        s = "**not seen on the %d earlier days**" % n
+        if x.get("other_kind"):
+            s += " (%d had one as big, of another kind)" % x["other_kind"]
+    if x.get("hourly"):
+        s += "; every hour at :%02d" % x["hourly"]["minute"]
+    return s
+
+
 def write_markdown(r, path):
     L = []
     b = r["baseline"]
     L.append("# What happened on %s: %s to %s\n" % (r["cluster"], r["from"].replace("T", " ")[:16],
                                                     r["to"].replace("T", " ")[:16]))
     if b["kind"] == "history":
-        L.append("- Baseline: the same time of day (±%s) on %d earlier days (%s)%s, and tonight's own ±%s."
+        L.append("- Baseline: the same time of day (±%s) on %d earlier days (windows ending %s)%s, and this "
+                 "window's own ±%s."
                  % (b["pool"], len(b["days"]), ", ".join(b["days"]),
                     ", each metric calibrated on those days" if b["calibrated"] else "", b["local"]))
     else:
-        L.append("- Baseline: tonight's own ±%s (no earlier days in the logs). A condition that lasted the whole "
+        L.append("- Baseline: this window's own ±%s (no earlier days in the logs). A condition that lasted the whole "
                  "window looks normal: see *Standing conditions*." % b["local"])
     st = r["settings"]
     L.append("- %d metrics, a point every %s. A metric is unusual at score >= %g and when the change is big enough "
@@ -1696,7 +1853,7 @@ def write_markdown(r, path):
     inc = r["incidents"]
     if r["night_max"] and inc:
         new = [x for x in inc if x["nights"] == 0]
-        L.append("**%s bigger than anything on the %d earlier nights%s.**\n" % (
+        L.append("**%s unlike anything on the %d earlier days%s.**\n" % (
             plural(len(new), "incident"), len(r["night_max"]),
             (": " + ", ".join("#%d at %s" % (x["id"], hm(x["start"])) for x in new)) if new else ""))
     if not inc:
@@ -1707,40 +1864,52 @@ def write_markdown(r, path):
             rows.append({"#": x["id"], "from": hm(x["start"]), "min": "%.0f" % x["minutes"],
                          "score": "%.0f" % x["score"], "spread": "%s, %s" % (plural(x["peak_metrics"], "metric"),
                                                                            plural(x["peak_areas"], "area")),
-                         "nights": "%d/%d" % (x["nights"], len(r["night_max"])) if x["nights"] is not None else "-",
+                         "nights": seen_before(x, len(r["night_max"])),
                          "note": ("starts %d min after #%d ended" % (x["follows"]["gap_min"], x["follows"]["id"])
                                   if x.get("follows") else ""),
                          "top": ", ".join("%s %s" % (t["metric"], fmt_v(t["value"], t["unit"]))
                                           for t in x["metrics"][:3])})
         hist = bool(r["night_max"])
         L.append(md_table(rows, ["#", "from", "min", "score", "spread"] + (["nights"] if hist else []) + ["note", "top"],
-                          ["#", "from", "min", "score", "at peak"] + (["earlier nights with one as big"] if hist else [])
+                          ["#", "from", "min", "score", "at peak"] + (["seen before"] if hist else [])
                           + ["", "strongest"]))
         L.append("Score: per area, its three most unusual metrics, each 1 to 3; it grows with breadth and strength, "
-                 "not with duration." + (" *Earlier nights with one as big*: how many earlier nights, scored the "
-                                         "same way, had an incident at least this big. 0 = never seen before."
-                                         if hist else "") + "\n")
+                 "not with duration. An area is one part of the system (disk, cpu, memory, sessions, "
+                 "locks, WAL ...): a burst of writes seen by iostat, vmstat and the kernel counters is one area."
+                 + (" *Seen before*: the earlier days are scored the same way; an incident of theirs is the same "
+                    "kind when it shares at least half of the areas, and counts when it was about as big "
+                    "(%d%% of the score) at any time, or at least half as big at the same time of day."
+                    % (100 * AS_BIG) if hist else "") + "\n")
     if r["minor"]:
         L.append("Also %d minor blip(s) below score %g: %s.\n" % (len(r["minor"]), st["min_score"],
                                                                  ", ".join(hm(x["start"]) for x in r["minor"])))
+    for p in r.get("recurring", []):
+        L.append("**Every hour at :%02d**: %d times in %d hours (%s)%s. Something scheduled: one cause, "
+                 "not %d.\n" % (p["minute"], p["count"], p["hours"], ", ".join(hm(t) for t in p["times"]),
+                                ", incidents " + ", ".join("#%d" % i for i in p["incidents"]) if p["incidents"]
+                                else "", p["count"]))
     if r["drift"]:
-        L.append("## Drift: different from earlier nights for much of the window\n")
+        L.append("## Drift: different from earlier days for much of the window\n")
         L.append(md_table([{"metric": d["metric"], "dir": d["direction"], "share": "%.0f%%" % (100 * d["share"]),
                             "tonight": fmt_v(d["tonight"], d["unit"]), "base": fmt_v(d["baseline"], d["unit"]),
                             "longest": "%s-%s" % (hm(d["longest_from"]), hm(d["longest_to"]))} for d in r["drift"]],
                           ["metric", "dir", "share", "tonight", "base", "longest"],
-                          ["metric", "", "of the time", "tonight (median)", "earlier nights", "longest stretch"]))
+                          ["metric", "", "of the time", "this window (median)", "earlier days", "longest stretch"]))
     L.append("## Standing conditions\n")
     L.extend(["- **%s.** %s" % (n["title"], n["detail"]) for n in r["standing"]] or ["_none found_"])
     L.append("")
     for x in inc:
         c = x["context"]
         L.append("## Incident %d: %s to %s\n" % (x["id"], hm(x["start"]), hm(c["window"][1])))
+        if r["night_max"]:
+            L.append("Areas: %s. Seen before: %s.\n" % (", ".join(x["areas"]), seen_before(x, len(r["night_max"]))))
         if x.get("follows"):
             L.append("_Starts %d min after incident %d ended: possibly its aftermath._\n" % (x["follows"]["gap_min"],
                                                                                           x["follows"]["id"]))
         L.append("### Unusual metrics\n")
-        L.append(md_table([{"metric": t["metric"], "at": hm(t["at"]), "value": fmt_v(t["value"], t["unit"]),
+        L.append(md_table([{"metric": t["metric"] + ("".join(" (same on %s)" % a.split(".")[0] for a in t["also"])
+                                                     if t.get("also") else ""),
+                            "at": hm(t["at"]), "value": fmt_v(t["value"], t["unit"]),
                             "baseline": fmt_v(t["baseline"], t["unit"]), "z": "%+.0f" % t["z"]}
                            for t in x["metrics"]], ["metric", "at", "value", "baseline", "z"],
                           ["metric", "peak at", "value", "usual", "score"]))
@@ -1818,7 +1987,7 @@ def main():
     ap.add_argument("--z", type=float, default=5.0, help="a metric is unusual from this score (default 5)")
     ap.add_argument("--z-strong", type=float, default=12.0, help="an extreme metric (default 12)")
     ap.add_argument("--min-areas", type=int, default=3,
-                    help="an incident needs this many areas (iostat, ash, checkpointer ...) unusual at once, or one "
+                    help="an incident needs this many areas (disk, sessions, checkpointer ...) unusual at once, or one "
                          "fewer with a metric >= --z-strong, or two extreme metrics of one area (default 3)")
     ap.add_argument("--min-score", type=float, default=8,
                     help="incidents scoring less are only counted (default 8)")
