@@ -49,6 +49,17 @@ class Helpers(unittest.TestCase):
         z.iloc[10:50] = 10.0                       # same strength for 40 minutes
         self.assertEqual(an.incident_score(z, idx[10], idx[49], 5.0), short)
 
+    def test_lock_tree_blocker_without_query(self):
+        """NULL root_query, root_user or root_state (a prepared transaction): no crash."""
+        lt = pandas.DataFrame({"_t": [10.0, 10.0, 11.0], "_g": ["a", "a", "b"], "pid": ["7", "8", "7"],
+                               "waiting_s": ["00:00:05", "00:00:03", "00:00:06"], "lock_type": ["transactionid"] * 3,
+                               "root_pids": ["{42}", "{42}", None], "root_user": [None, None, "app"],
+                               "root_state": [None, None, "active"], "root_query": [None, None, "UPDATE t"]})
+        rows = an.ctx_lock_tree(lt, 0, 100)
+        self.assertEqual([(r["root_pid"], r["waiters"], r["root_query"], r["max_wait_s"]) for r in rows],
+                         [("42", 2, "", 5.0), ("", 1, "UPDATE t", 6.0)])
+        json.dumps(an.clean(rows), allow_nan=False)
+
 
 @unittest.skipUnless(HAVE, "needs pandas and numpy")
 class EndToEnd(unittest.TestCase):

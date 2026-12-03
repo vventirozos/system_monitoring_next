@@ -1240,10 +1240,14 @@ def ctx_lock_tree(lt, s, e):
     if w.empty:
         return []
     w = w.assign(_w=num(w["waiting_s"]), _root=w["root_pids"].fillna("").str.extract(r"\{?(\d+)")[0])
-    g = w.groupby(["_root", "root_user", "root_state", "root_query"], dropna=False).agg(
+    # a blocker without a query, user or state is NULL in the log (a prepared transaction,
+    # a session that never ran a statement, one we may not see): NaN here, not text
+    keys = ["_root", "root_user", "root_state", "root_query"]
+    w = w.assign(**{k: (w[k] if k in w else pd.Series("", index=w.index)).fillna("").astype(str) for k in keys})
+    g = w.groupby(keys).agg(
         waiters=("pid", "nunique"), max_wait_s=("_w", "max"), lock=("lock_type", "first"))
     g = g.sort_values("waiters", ascending=False).head(8)
-    return [{"root_pid": k[0], "root_user": k[1], "root_state": k[2], "root_query": (k[3] or "")[:200],
+    return [{"root_pid": k[0], "root_user": k[1], "root_state": k[2], "root_query": k[3][:200],
              "waiters": int(v["waiters"]), "max_wait_s": float(v["max_wait_s"]), "lock": v["lock"]}
             for k, v in g.to_dict("index").items()]
 
